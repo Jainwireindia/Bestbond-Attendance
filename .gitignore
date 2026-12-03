@@ -1,0 +1,5 @@
+*.gs
+appsscript.json
+SETUP.md
+*.csv
+*.xlsx
