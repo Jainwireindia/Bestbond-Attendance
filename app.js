@@ -1,12 +1,16 @@
 'use strict';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const $ = s => document.querySelector(s);
 const view = $('#view');
 const store = {
   get(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
   set(k, v) { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch (e) {} }
 };
-const S = { token: store.get('bb_token'), boot: null, tab: 'mark', mode: 'day', date: '', month: '', pending: new Map(), install: null };
+const jget = k => { try { return JSON.parse(store.get(k) || 'null'); } catch (e) { return null; } };
+const jset = (k, v) => store.set(k, v == null ? '' : JSON.stringify(v));
+const S = { token: store.get('bb_token'), boot: null, tab: 'mark', mode: 'day', date: '', month: '', install: null, screen: 0, redraw: null, rep: null };
+const FRESH = 20000;            // data younger than this is not asked for again
+const LOADING = '<div class="card muted">Loading…</div>';
 
 /* ---------- helpers ---------- */
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -20,29 +24,39 @@ function iso(text) {
 const addDays = (d, n) => { const t = new Date(d + 'T00:00:00Z'); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
 const dow = d => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(d + 'T00:00:00Z').getUTCDay()];
 const lastDay = k => new Date(Date.UTC(+k.slice(0, 4), +k.slice(5), 0)).toISOString().slice(0, 10);
+const nextMonth = k => addDays(lastDay(k), 1).slice(0, 7);
 const monthName = k => ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][+k.slice(5) - 1] + ' ' + k.slice(0, 4);
 const isAdmin = () => S.boot && S.boot.user.role === 'admin';
+const me = () => S.boot ? S.boot.user.username : '';
 const apiUrl = () => window.APP_CONFIG.API_URL;
 const count = (marks, c) => marks.filter(m => m === c).length;
 const totals = marks => { const h = count(marks, 'H'); return { present: count(marks, 'O') + h / 2, leave: count(marks, 'X') + h / 2, half: h, blank: count(marks, '') }; };
+const hhmm = t => new Date(t).toTimeString().slice(0, 5);
+const codeText = c => c || 'blank';
 
 function toast(msg, bad) {
   const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
   clearTimeout(toast.timer); toast.timer = setTimeout(() => t.className = '', bad ? 6000 : 3000);
 }
-let busy = 0;
-async function api(action, data = {}) {
-  $('#busy').hidden = !(++busy);
+// The busy cover shows only if a direct action takes longer than a moment.
+let busy = 0, busyT = 0;
+function setBusy(d) {
+  busy += d; clearTimeout(busyT);
+  if (busy > 0) busyT = setTimeout(() => { $('#busy').hidden = false; }, 300); else $('#busy').hidden = true;
+}
+function fail(msg, flags) { const e = new Error(msg); Object.assign(e, flags); return e; }
+async function api(action, data = {}, quiet = false) {
+  if (!quiet) setBusy(1);
   try {
-    let json;
+    let res, json;
     try {
       // text/plain avoids a CORS preflight, which Apps Script cannot answer
-      const res = await fetch(apiUrl(), { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ...data, action, token: S.token }) });
-      json = await res.json();
-    } catch (e) { throw new Error(navigator.onLine ? 'Could not reach the server. Check the web app link.' : 'You are offline. Connect to the internet and try again.'); }
-    if (!json.ok) { if (json.auth) logout(); throw new Error(json.error); }
+      res = await fetch(apiUrl(), { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ...data, action, token: S.token }) });
+    } catch (e) { throw fail(navigator.onLine ? 'Could not reach the server.' : 'You are offline.', { net: true }); }
+    try { json = await res.json(); } catch (e) { throw fail('The server is busy. It will try again.', { net: true }); }
+    if (!json.ok) { if (json.auth) logout(true); throw fail(json.error, { auth: !!json.auth }); }
     return json.data;
-  } finally { $('#busy').hidden = !(--busy); }
+  } finally { if (!quiet) setBusy(-1); }
 }
 const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
 
@@ -55,12 +69,228 @@ document.addEventListener('input', e => {
 const readDate = id => { const v = iso($('#' + id).value); if (!v) throw new Error('Enter the date as DD-MM-YYYY'); return v; };
 const on = (sel, fn, ev = 'click') => document.querySelectorAll(sel).forEach(el => el.addEventListener(ev, guard(e => fn(el, e))));
 
+/* ---------- local copy of the sheet ----------
+   Attendance already seen is kept on the phone, so screens open at once.
+   Fresh data is fetched quietly in the background and the screen updates if it changed. */
+const DB = { days: new Map(), at: new Map(), jobs: new Map() };
+function dbReset() { DB.days.clear(); DB.at.clear(); }
+function absorb(data, startedAt) {
+  data.days.forEach((day, j) => {
+    const cells = {};
+    data.staff.forEach(p => { if (p.cells[j] !== null) cells[p.name] = p.cells[j]; });
+    DB.days.set(day.date, { created: day.created, holiday: day.holiday, cells });
+  });
+  // a save that finished after this read started is newer than what the read saw
+  Q.done.forEach(o => { if (o.at > startedAt) setCell(o.date, o.name, o.now, true); });
+  keepCache();
+}
+function setCell(d, n, code, quiet) {
+  const day = DB.days.get(d);
+  if (day && (n in day.cells || code)) day.cells[n] = code;
+  if (!quiet) keepCache();
+}
+/** What to ask the server for: admins get whole months, users their 7-day window. */
+function spans(from, to) {
+  if (!isAdmin()) return [[S.boot.weekStart, S.boot.today]];
+  const out = [];
+  for (let k = from.slice(0, 7); k <= to.slice(0, 7); k = nextMonth(k)) out.push([k + '-01', lastDay(k)]);
+  return out;
+}
+function fetchSpan(f, t) {
+  const k = f + '|' + t;
+  if (!DB.jobs.has(k)) {
+    const started = Date.now();
+    DB.jobs.set(k, api('range', { from: f, to: t }, true)
+      .then(d => { absorb(d, started); DB.at.set(k, Date.now()); })
+      .finally(() => DB.jobs.delete(k)));
+  }
+  return DB.jobs.get(k);
+}
+function covered(from, to) { for (let d = from; d <= to; d = addDays(d, 1)) if (!DB.days.has(d)) return false; return true; }
+function build(from, to) {
+  const days = [], names = new Set();
+  for (let d = from; d <= to; d = addDays(d, 1)) {
+    const x = DB.days.get(d);
+    days.push({ date: d, created: x.created, holiday: x.holiday });
+    Object.keys(x.cells).forEach(n => names.add(n));
+  }
+  const staff = [...names].sort().map(name => ({ name, cells: days.map(day => { const c = DB.days.get(day.date).cells; return name in c ? c[name] : null; }) }));
+  return { days, staff };
+}
+/** Shows saved data at once (if any), then refreshes in the background. */
+async function loadRange(from, to, box, render) {
+  const screen = S.screen, sp = spans(from, to);
+  const stale = sp.some(([f, t]) => !(Date.now() - (DB.at.get(f + '|' + t) || 0) < FRESH));
+  const show = () => { if (S.screen !== screen) return; S.redraw = render; render(); };
+  if (covered(from, to)) {
+    show();
+    if (!stale) return;
+    const sig = JSON.stringify(build(from, to));
+    Promise.all(sp.map(([f, t]) => fetchSpan(f, t)))
+      .then(() => { if (JSON.stringify(build(from, to)) !== sig) show(); })
+      .catch(e => { if (!e.net && !e.auth) toast(e.message, true); });
+    return;
+  }
+  box.innerHTML = LOADING;
+  await Promise.all(sp.map(([f, t]) => fetchSpan(f, t)));
+  if (!covered(from, to)) throw new Error('These dates could not be loaded');
+  show();
+}
+function forgetMonth(k) {
+  [...DB.days.keys()].forEach(d => { if (d.startsWith(k)) DB.days.delete(d); });
+  DB.at.clear();
+}
+let cacheT = 0;
+function keepCache() {
+  clearTimeout(cacheT);
+  cacheT = setTimeout(() => {
+    if (!S.boot) return;
+    const from = addDays(S.boot.today, -70), to = addDays(S.boot.today, 40);
+    jset('bb_cache_' + me(), [...DB.days].filter(([d]) => d >= from && d <= to));
+  }, 800);
+}
+
+/** Admin lists (staff, report, holidays, users, log): same idea, one entry per request. */
+const C = new Map();
+async function cached(action, box, render) {
+  const screen = S.screen, hit = C.get(action);
+  const get = () => api(action, {}, true).then(d => { C.set(action, { d, at: Date.now() }); return d; });
+  if (hit) {
+    render(hit.d);
+    if (Date.now() - hit.at < FRESH) return;
+    get().then(d => { if (S.screen === screen && JSON.stringify(d) !== JSON.stringify(hit.d)) render(d); }).catch(() => {});
+    return;
+  }
+  if (box) box.innerHTML = LOADING;
+  const d = await get();
+  if (S.screen === screen) render(d);
+}
+/** After staff, month or holiday changes, saved copies are out of date. */
+function dataChanged() { C.clear(); dbReset(); keepCache(); }
+
+/* ---------- sync queue ----------
+   Every tap is stored on the phone first, then sent to the sheet in the background,
+   one batch at a time, in the order made. Nothing is dropped: a change leaves the list
+   only when the sheet confirms it. If someone else changed the same box meanwhile,
+   the change waits for you to choose (it never overwrites silently). */
+const Q = { ops: [], done: [], busy: false, timer: 0, delay: 0, err: '' };
+let opId = Date.now();
+const kOf = o => o.date + '|' + o.name;
+function qLast(k) { for (let i = Q.ops.length - 1; i >= 0; i--) if (kOf(Q.ops[i]) === k) return Q.ops[i]; return null; }
+const shown = (d, n, saved) => { const o = qLast(d + '|' + n); return o ? o.code : saved; };
+const qState = (d, n) => { const o = qLast(d + '|' + n); return o ? (o.state === 'fail' || o.state === 'conflict' ? ' qf' : ' qw') : ''; };
+function qSave() { if (S.boot) jset('bb_queue_' + me(), { ops: Q.ops, done: Q.done.slice(0, 60) }); badge(); }
+function qLoad() {
+  const x = jget('bb_queue_' + me()) || {};
+  Q.ops = (x.ops || []).map(o => o.state === 'send' ? { ...o, state: 'wait' } : o);
+  Q.done = x.done || []; Q.delay = 0; Q.err = '';
+  opId = Math.max(opId, ...Q.ops.map(o => o.id));
+}
+const unsynced = () => Q.ops.length;
+
+function change(d, n, saved, code) {
+  const o = qLast(d + '|' + n);
+  if (o && o.state !== 'send') {
+    if (o.state === 'conflict') o.base = o.now;          // you saw the sheet's value and chose again
+    o.code = code; o.state = 'wait'; o.msg = ''; o.t = Date.now();
+    if (o.code === o.base) Q.ops.splice(Q.ops.indexOf(o), 1);
+  } else {
+    const base = o ? o.code : saved;                     // build on a change that is still being sent
+    if (code !== base) Q.ops.push({ id: ++opId, date: d, name: n, base, code, state: 'wait', t: Date.now() });
+  }
+  qSave(); syncSoon(1200);
+}
+/** A change that failed takes over any later change to the same box. */
+function merge(o) {
+  Q.ops.filter(x => x !== o && kOf(x) === kOf(o) && x.state === 'wait').forEach(l => { o.code = l.code; Q.ops.splice(Q.ops.indexOf(l), 1); });
+  if (o.code === (o.state === 'conflict' ? o.now : o.base)) Q.ops.splice(Q.ops.indexOf(o), 1);
+}
+function syncSoon(ms) { clearTimeout(Q.timer); Q.timer = setTimeout(sync, ms); }
+async function sync() {
+  clearTimeout(Q.timer); Q.timer = 0;
+  if (Q.busy || !S.token || !S.boot) return;
+  const batch = Q.ops.filter(o => o.state === 'wait').slice(0, 150);
+  if (!batch.length) return badge();
+  Q.busy = true; batch.forEach(o => { o.state = 'send'; }); qSave();
+  let next = 0;
+  try {
+    const r = await api('save', { changes: batch.map(({ id, date, name, base, code }) => ({ id, date, name, base, code })) }, true);
+    const res = new Map((r.results || batch.map(o => ({ id: o.id, ok: true, now: o.code }))).map(x => [x.id, x]));
+    const at = Date.now();
+    batch.forEach(o => {
+      const x = res.get(o.id) || { error: 'The server did not answer for this change' };
+      if (x.ok) { Q.ops.splice(Q.ops.indexOf(o), 1); setCell(o.date, o.name, x.now); Q.done.unshift({ ...o, now: x.now, state: 'done', at }); }
+      else if (x.conflict) { o.state = 'conflict'; o.now = x.now; setCell(o.date, o.name, x.now); merge(o); }
+      else { o.state = 'fail'; o.msg = x.error; merge(o); }
+    });
+    Q.done = Q.done.slice(0, 60); Q.delay = 0; Q.err = '';
+    const bad = batch.filter(o => o.state === 'fail' || o.state === 'conflict').length;
+    if (bad) toast(`${bad} ${bad === 1 ? 'change needs' : 'changes need'} your check. Tap the sync button at the top.`, true);
+    next = 100;
+  } catch (e) {
+    batch.forEach(o => { if (o.state === 'send') o.state = 'wait'; });
+    if (!e.auth) { Q.delay = Math.min(60000, Q.delay ? Q.delay * 2 : 3000); next = Q.delay; Q.err = e.message; }
+  } finally {
+    Q.busy = false; qSave();
+    if (S.redraw) S.redraw();
+    if ($('#sheet') && !$('#sheet').hidden) syncList();
+  }
+  if (next && Q.ops.some(o => o.state === 'wait')) syncSoon(next);
+}
+function badge() {
+  const b = $('#sync'); if (!b) return;
+  const wait = Q.ops.filter(o => o.state === 'wait' || o.state === 'send').length;
+  const bad = Q.ops.length - wait;
+  b.className = 'sync' + (bad ? ' bad' : wait ? ' wait' : '');
+  b.innerHTML = bad ? `! ${bad} to check` : wait ? `<i></i>${navigator.onLine ? 'Saving' : 'Offline'} ${wait}` : '✓ Saved';
+  b.setAttribute('aria-label', bad ? `${bad} changes need your check` : wait ? `${wait} changes waiting to save` : 'All changes saved');
+}
+function syncList() {
+  const sh = $('#sheet'); sh.hidden = false;
+  const bad = Q.ops.filter(o => o.state === 'fail' || o.state === 'conflict'), wait = Q.ops.filter(o => o.state === 'wait' || o.state === 'send');
+  const line = (o, extra) => `<div class="person"><span><span class="nm">${dmy(o.date)} · ${esc(o.name)}</span><div class="muted">${codeText(o.base)} → <b>${codeText(o.code)}</b>${extra || ''}</div></span>`;
+  sh.innerHTML = `<div class="panel" role="dialog" aria-label="Sync list"><div class="row between"><h2>Sync list</h2><button id="sx" aria-label="Close">Close</button></div>
+    <p class="muted">Changes are kept on this phone until the sheet confirms them, then sent one batch at a time.</p>
+    ${Q.err && wait.length ? `<p class="card muted">Last try: ${esc(Q.err)} Trying again soon.</p>` : ''}
+    ${bad.length ? `<h3>Needs your check (${bad.length})</h3><div class="card">${bad.map(o => line(o, o.state === 'conflict'
+      ? `<br>Changed in the sheet to <b>${codeText(o.now)}</b> before yours was saved.` : `<br>${esc(o.msg)}`) +
+      `<span class="acts">${o.state === 'conflict' ? `<button class="small" data-use="${o.id}">Use mine</button><button class="small" data-drop="${o.id}">Keep ${codeText(o.now)}</button>`
+        : `<button class="small" data-retry="${o.id}">Try again</button><button class="small warn" data-drop="${o.id}">Remove</button>`}</span></div>`).join('')}</div>` : ''}
+    <h3>Waiting (${wait.length})</h3><div class="card">${wait.map(o => line(o) + `<span class="muted">${o.state === 'send' ? 'Sending…' : 'Waiting'}</span></div>`).join('') || '<span class="muted">Nothing waiting.</span>'}</div>
+    <button class="main wide" id="snow" ${wait.length ? '' : 'disabled'}>Sync now</button>
+    <h3>Saved recently</h3><div class="card">${Q.done.slice(0, 30).map(o => line(o) + `<span class="muted">✓ ${hhmm(o.at)}</span></div>`).join('') || '<span class="muted">Nothing yet.</span>'}</div></div>`;
+  const find = id => Q.ops.find(o => o.id === +id);
+  const after = () => { qSave(); syncList(); if (S.redraw) S.redraw(); };
+  on('#sx', () => { sh.hidden = true; });
+  on('#snow', () => { Q.delay = 0; sync(); });
+  on('[data-use]', el => { const o = find(el.dataset.use); if (o) { o.base = o.now; o.state = 'wait'; syncSoon(50); } after(); });
+  on('[data-retry]', el => { const o = find(el.dataset.retry); if (o) { o.state = 'wait'; o.msg = ''; syncSoon(50); } after(); });
+  on('[data-drop]', el => { const o = find(el.dataset.drop); if (o) Q.ops.splice(Q.ops.indexOf(o), 1); after(); });
+}
+$('#sync').addEventListener('click', () => syncList());
+$('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') e.target.hidden = true; });
+window.addEventListener('online', () => { badge(); sync(); });
+window.addEventListener('offline', badge);
+document.addEventListener('visibilitychange', () => {
+  if (!S.boot) return;
+  sync();                                           // send what is waiting before the phone sleeps
+  if (document.visibilityState === 'visible') refreshBoot();
+});
+setInterval(() => { if (!Q.busy && !Q.timer && Q.ops.some(o => o.state === 'wait')) sync(); }, 30000);
+
 /* ---------- login and shell ---------- */
-function logout() {
-  S.token = ''; S.boot = null; S.pending.clear(); store.set('bb_token', ''); showLogin();
+function logout(expired) {
+  if (!S.token) return;
+  if (!expired && unsynced() && !confirm(`${unsynced()} changes are not saved in the sheet yet. Log out and lose them?`)) return;
+  if (!expired && S.boot) { store.set('bb_queue_' + me(), ''); store.set('bb_cache_' + me(), ''); }
+  const kept = expired && unsynced();
+  S.token = ''; S.boot = null; S.redraw = null; Q.ops = []; Q.done = []; clearTimeout(Q.timer); Q.timer = 0;
+  dbReset(); C.clear(); store.set('bb_token', ''); store.set('bb_boot', '');
+  showLogin();
+  if (expired) toast(kept ? 'Please log in again. Your unsaved changes are kept and will be sent after you log in.' : 'Please log in again.', true);
 }
 function showLogin() {
-  $('#top').hidden = $('#nav').hidden = true; removeSaveBar();
+  $('#top').hidden = $('#nav').hidden = true; $('#sheet').hidden = true;
   view.innerHTML = `<div class="login"><img src="icons/logo.svg" alt="BB Attendance logo" width="96" height="96"><h2>BB Attendance</h2>
   <form class="card" id="lf"><label for="pin">Enter your PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="current-password" required>
   <button class="main wide">Log in</button></form>${installButton()}<p class="muted">Version ${APP_VERSION}</p></div>`;
@@ -90,64 +320,72 @@ function tabs() {
   return isAdmin() ? [['mark', 'Mark'], ['register', 'Register'], ['staff', 'Staff'], ['reports', 'Reports'], ['more', 'More']]
     : [['mark', 'Mark'], ['staff', 'Add staff'], ['month', 'New month'], ['more', 'Account']];
 }
-function start(boot) {
-  S.boot = boot; S.tab = 'mark'; S.mode = 'day'; S.date = boot.today; S.month = '';
-  $('#top').hidden = $('#nav').hidden = false;
+function useBoot(boot) {
+  S.boot = boot;
+  if (boot.token) { S.token = boot.token; store.set('bb_token', boot.token); }   // the server renews the session
+  const { token, ...keep } = boot;
+  S.boot = keep; jset('bb_boot', keep);
   $('#who').textContent = `${boot.user.name} · ${boot.user.role}`;
-  go('mark');
 }
-function leaveOk() {
-  if (!S.pending.size) return true;
-  if (!confirm('Discard unsaved changes?')) return false;
-  S.pending.clear(); return true;
+function start(boot) {
+  useBoot(boot);
+  S.tab = 'mark'; S.mode = 'day'; S.date = boot.today; S.month = ''; S.rep = null;
+  dbReset(); C.clear();
+  (jget('bb_cache_' + me()) || []).forEach(([d, x]) => DB.days.set(d, x));
+  qLoad();
+  $('#top').hidden = $('#nav').hidden = false;
+  badge();
+  go('mark');
+  sync();
+}
+/** Quietly checks the server: new day, new months, fresh session. */
+async function refreshBoot() {
+  if (!S.boot || refreshBoot.busy || Date.now() - (refreshBoot.at || 0) < 60000) return;
+  refreshBoot.busy = true;
+  try {
+    const old = S.boot, b = await api('boot', {}, true);
+    refreshBoot.at = Date.now();
+    if (!S.boot) return;
+    useBoot(b);
+    if (b.user.role !== old.user.role || b.today !== old.today) {
+      if (S.date === old.today || (!isAdmin() && S.date < b.weekStart)) S.date = b.today;
+      go(S.tab);
+    } else if (JSON.stringify(b.months) !== JSON.stringify(old.months) && ['register', 'month'].includes(S.tab)) go(S.tab);
+    if (b.version !== APP_VERSION && !refreshBoot.warned) { refreshBoot.warned = true; if (b.version < APP_VERSION) toast('The server script is older than the app. Deploy the new Code.gs.', true); }
+  } catch (e) { /* offline: keep working from the saved copy */ }
+  finally { refreshBoot.busy = false; }
 }
 const go = guard(async tab => {
-  S.tab = tab; removeSaveBar(); view.innerHTML = '';
+  S.tab = tab; S.screen++; S.redraw = null; view.innerHTML = '';
   $('#nav').innerHTML = tabs().map(([id, name]) => `<button data-t="${id}" class="${id === tab ? 'on' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[id]}</svg>${name}</button>`).join('');
-  on('#nav button', el => { if (leaveOk()) go(el.dataset.t); });
-  await PAGES[tab]();
+  on('#nav button', el => go(el.dataset.t));
   window.scrollTo(0, 0);
+  await PAGES[tab]();
 });
+/** Moves within a page (day, week, month) without going through the tab bar. */
+const nav = fn => guard(async () => { S.screen++; S.redraw = null; await fn(); });
 
 /* ---------- marking ---------- */
-const key = (d, n) => d + '|' + n;
-const current = (d, n, saved) => S.pending.has(key(d, n)) ? S.pending.get(key(d, n)).code : saved;
-function setMark(d, n, saved, code) {
-  if (code === saved) S.pending.delete(key(d, n)); else S.pending.set(key(d, n), { date: d, name: n, code });
-}
 const locked = saved => !isAdmin() && (saved === 'S' || saved === 'PH');
 const cycle = c => { const list = isAdmin() ? ['', 'O', 'X', 'H', 'S', 'PH'] : ['', 'O', 'X', 'H']; return list[(list.indexOf(c) + 1) % list.length]; };
-
-function removeSaveBar() { const b = $('#savebar'); if (b) b.remove(); }
-function saveBar(redraw, reload) {
-  removeSaveBar();
-  if (!S.pending.size) return;
-  document.body.insertAdjacentHTML('beforeend', `<div id="savebar"><div><button id="undo">Undo</button><button class="main" id="save">Save attendance (${S.pending.size})</button></div></div>`);
-  $('#undo').onclick = () => { S.pending.clear(); redraw(); };
-  $('#save').onclick = guard(async () => {
-    const r = await api('save', { changes: [...S.pending.values()] });
-    S.pending.clear(); removeSaveBar(); await reload(); toast(`Saved ${r.saved} ${r.saved === 1 ? 'entry' : 'entries'}`);
-  });
-}
+const HINT = '<p class="muted">Changes save by themselves. The button at the top shows when everything is saved.</p>';
 
 async function pageMark() {
-  const b = S.boot;
   view.innerHTML = `<div class="seg"><button data-m="day" class="${S.mode === 'day' ? 'on' : ''}">Day</button><button data-m="week" class="${S.mode === 'week' ? 'on' : ''}">Week</button></div><div id="body"></div>`;
-  on('.seg button', async el => { if (leaveOk()) { S.mode = el.dataset.m; removeSaveBar(); await pageMark(); } });
+  on('.seg button', el => { S.mode = el.dataset.m; return nav(pageMark)(); });
   if (S.mode === 'day') return markDay();
-  const end = isAdmin() ? S.date : b.today;
+  const end = isAdmin() ? S.date : S.boot.today;
   return grid($('#body'), addDays(end, -6), end, isAdmin());
 }
 
 async function markDay() {
-  const b = S.boot, d = S.date;
-  const data = await api('range', { from: d, to: d });
-  const day = data.days[0];
-  const draw = () => {
-    const marks = data.staff.map(p => current(d, p.name, p.cells[0]));
+  const b = S.boot, d = S.date, box = $('#body');
+  const render = () => {
+    const data = build(d, d), day = data.days[0];
+    const marks = data.staff.map(p => shown(d, p.name, p.cells[0]));
     const t = totals(marks);
     const codes = isAdmin() ? ['O', 'X', 'H', 'S', 'PH'] : ['O', 'X', 'H'];
-    $('#body').innerHTML = `<div class="card">
+    box.innerHTML = `<div class="card">
       <div class="row between"><button id="prev" aria-label="Previous day" ${!isAdmin() && d <= b.weekStart ? 'disabled' : ''}>‹</button>
       <div style="text-align:center"><strong>${dow(d)} ${dmy(d)}</strong>${day.holiday ? `<div class="muted">${esc(day.holiday)}</div>` : ''}</div>
       <button id="next" aria-label="Next day" ${!isAdmin() && d >= b.today ? 'disabled' : ''}>›</button></div>
@@ -157,28 +395,26 @@ async function markDay() {
       <button class="wide" id="all" style="margin:0 0 10px">Mark all blank as present</button>
       <div class="card">${data.staff.map((p, i) => `<div class="person"><span class="nm">${esc(p.name)}</span><span class="marks">${
         locked(p.cells[0]) ? `<button class="c${p.cells[0]}" disabled>${p.cells[0]}</button>` :
-        codes.map(c => `<button data-i="${i}" data-c="${c}" aria-pressed="${marks[i] === c}" class="${marks[i] === c ? 'c' + c + (S.pending.has(key(d, p.name)) ? ' dirty' : '') : ''}">${c}</button>`).join('')}</span></div>`).join('')}</div>
-      <p class="muted">Present ${t.present} · Leave ${t.leave} · Not marked ${t.blank}<br>O present · X leave · H half day · S Sunday · PH holiday. Tap a selected mark again to clear it.</p>`}`;
-    const move = async n => { if (leaveOk()) { S.date = n; removeSaveBar(); await markDay(); } };
+        codes.map(c => `<button data-i="${i}" data-c="${c}" aria-pressed="${marks[i] === c}" class="${marks[i] === c ? 'c' + c + qState(d, p.name) : ''}">${c}</button>`).join('')}</span></div>`).join('')}</div>
+      <p class="muted">Present ${t.present} · Leave ${t.leave} · Not marked ${t.blank}<br>O present · X leave · H half day · S Sunday · PH holiday. Tap a selected mark again to clear it.</p>${HINT}`}`;
+    const move = n => { S.date = n; return nav(markDay)(); };
     on('#prev', () => move(addDays(d, -1)));
     on('#next', () => move(addDays(d, 1)));
     on('#gobtn', () => move(readDate('jump')));
-    on('#mk', () => makeMonth(d.slice(0, 7), markDay));
+    on('#mk', () => makeMonth(d.slice(0, 7), nav(markDay)));
     on('.marks button[data-i]', el => {
-      const p = data.staff[el.dataset.i], now = current(d, p.name, p.cells[0]);
-      setMark(d, p.name, p.cells[0], now === el.dataset.c ? '' : el.dataset.c); draw();
+      const p = data.staff[el.dataset.i], now = shown(d, p.name, p.cells[0]);
+      change(d, p.name, p.cells[0], now === el.dataset.c ? '' : el.dataset.c); render();
     });
-    on('#all', () => { data.staff.forEach(p => { if (current(d, p.name, p.cells[0]) === '' && !locked(p.cells[0])) setMark(d, p.name, p.cells[0], 'O'); }); draw(); });
-    saveBar(draw, markDay);
+    on('#all', () => { data.staff.forEach(p => { if (shown(d, p.name, p.cells[0]) === '' && !locked(p.cells[0])) change(d, p.name, p.cells[0], 'O'); }); render(); });
   };
-  draw();
+  await loadRange(d, d, box, render);
 }
 
 /** Editable grid used by the week view and the admin month register. */
 async function grid(box, from, to, canMove) {
-  const data = await api('range', { from, to });
-  const reload = () => grid(box, from, to, canMove);
-  const draw = () => {
+  const render = () => {
+    const data = build(from, to);
     const old = box.querySelector('.scroll'), pos = old ? [old.scrollLeft, old.scrollTop] : [0, 0];
     const week = data.days.length <= 7;
     box.innerHTML = `${canMove ? `<div class="row between" style="margin-bottom:8px"><button id="wprev">‹ Earlier</button><button id="wnext">Later ›</button></div>` : ''}
@@ -186,23 +422,22 @@ async function grid(box, from, to, canMove) {
     ${data.days.some(x => !x.created) ? '<p class="card">Some dates belong to a month that has not been created yet.</p>' : ''}
     <div class="scroll"><table><thead><tr><th class="name">Staff</th>${data.days.map(x => `<th title="${esc(x.holiday)}">${week ? x.date.slice(8) + '-' + x.date.slice(5, 7) : x.date.slice(8)}<br><span class="muted">${dow(x.date)}</span></th>`).join('')}<th>Present</th><th>Leave</th></tr></thead>
     <tbody>${data.staff.map((p, i) => {
-      const marks = p.cells.map((c, j) => c === null ? null : current(data.days[j].date, p.name, c)), t = totals(marks);
+      const marks = p.cells.map((c, j) => c === null ? null : shown(data.days[j].date, p.name, c)), t = totals(marks);
       return `<tr><td class="name">${esc(p.name)}</td>${p.cells.map((c, j) => {
         if (c === null) return '<td class="muted">–</td>';
         const dt = data.days[j].date, m = marks[j];
-        return `<td class="cell"><button data-i="${i}" data-j="${j}" aria-label="${esc(p.name)} ${dmy(dt)} ${m || 'blank'}" class="${m ? 'c' + m : ''}${S.pending.has(key(dt, p.name)) ? ' dirty' : ''}" ${locked(c) ? 'disabled' : ''}>${esc(m)}</button></td>`;
+        return `<td class="cell"><button data-i="${i}" data-j="${j}" aria-label="${esc(p.name)} ${dmy(dt)} ${m || 'blank'}" class="${m ? 'c' + m : ''}${qState(dt, p.name)}" ${locked(c) ? 'disabled' : ''}>${esc(m)}</button></td>`;
       }).join('')}<td><b>${t.present}</b></td><td><b>${t.leave}</b></td></tr>`;
-    }).join('')}</tbody></table></div>`;
+    }).join('')}</tbody></table></div>${HINT}`;
     const s = box.querySelector('.scroll'); s.scrollLeft = old ? pos[0] : (week ? s.scrollWidth : 0); s.scrollTop = pos[1];
     on('td.cell button', el => {
       const p = data.staff[el.dataset.i], saved = p.cells[el.dataset.j], dt = data.days[el.dataset.j].date;
-      setMark(dt, p.name, saved, cycle(current(dt, p.name, saved))); draw();
+      change(dt, p.name, saved, cycle(shown(dt, p.name, saved))); render();
     });
-    const shift = async n => { if (leaveOk()) { S.date = addDays(to, n); removeSaveBar(); await pageMark(); } };
+    const shift = n => { S.date = addDays(to, n); return nav(pageMark)(); };
     on('#wprev', () => shift(-7)); on('#wnext', () => shift(7));
-    saveBar(draw, reload);
   };
-  draw();
+  await loadRange(from, to, box, render);
 }
 
 async function pageRegister() {
@@ -210,8 +445,8 @@ async function pageRegister() {
   if (!months.length) { view.innerHTML = '<div class="card">No month tabs found.</div>'; return; }
   if (!months.some(m => m.key === S.month)) S.month = months[months.length - 1].key;
   view.innerHTML = `<h2>Month register</h2><div class="row" style="flex-wrap:nowrap;margin-bottom:8px"><select id="ms" aria-label="Month">${monthOptions(S.month)}</select><button id="newm">New month</button></div><div id="body"></div>`;
-  on('#ms', async el => { if (!leaveOk()) { el.value = S.month; return; } S.month = el.value; removeSaveBar(); await pageRegister(); }, 'change');
-  on('#newm', () => { if (leaveOk()) go('month'); });
+  on('#ms', el => { S.month = el.value; return nav(pageRegister)(); }, 'change');
+  on('#newm', () => go('month'));
   await grid($('#body'), S.month + '-01', lastDay(S.month), false);
 }
 const monthOptions = sel => S.boot.months.map(m => `<option value="${m.key}" ${m.key === sel ? 'selected' : ''}>${monthName(m.key)}</option>`).join('');
@@ -220,43 +455,48 @@ const monthOptions = sel => S.boot.months.map(m => `<option value="${m.key}" ${m
 async function makeMonth(k, after) {
   if (!confirm(`Create the ${monthName(k)} register?`)) return;
   const r = await api('createMonth', { key: k });
-  S.boot = r.boot; toast(`Created tab ${r.tab}`); await after();
+  useBoot(r.boot); forgetMonth(k); C.clear(); toast(`Created tab ${r.tab}`); await after();
 }
 async function pageMonth() {
   const have = new Set(S.boot.months.map(m => m.key));
   const cur = S.boot.today.slice(0, 7), choices = [];
   let k = cur;
-  for (let i = 0; i < (isAdmin() ? 13 : 2); i++) { if (!have.has(k)) choices.push(k); k = addDays(lastDay(k), 1).slice(0, 7); }
+  for (let i = 0; i < (isAdmin() ? 13 : 2); i++) { if (!have.has(k)) choices.push(k); k = nextMonth(k); }
   view.innerHTML = `<h2>Create a new month</h2><div class="card">${choices.length ? `<label for="nk">Month</label><select id="nk">${choices.map(c => `<option value="${c}">${monthName(c)}</option>`).join('')}</select>
     <button class="main wide" id="make">Create month</button><p class="muted">Dates, weekdays, Sundays, holidays, current staff and totals are filled in.</p>` : 'This month and the next are already created.'}</div>
     <h3>Months in the sheet</h3><div class="card">${S.boot.months.slice().reverse().map(m => `<div class="person"><span class="nm">${monthName(m.key)}</span><span class="muted">${esc(m.tab)}</span></div>`).join('')}</div>`;
-  on('#make', () => makeMonth($('#nk').value, pageMonth));
+  on('#make', () => makeMonth($('#nk').value, nav(pageMonth)));
 }
 
 /* ---------- staff ---------- */
-async function pageStaff(list) {
+async function pageStaff() {
   const admin = isAdmin();
-  if (admin && !Array.isArray(list)) list = await api('staffList');
   view.innerHTML = `<h2>Add staff</h2><form class="card" id="af"><label for="sn">Name</label><input id="sn" maxlength="40" autocapitalize="characters" required>
-    <label for="sj">Joining date</label>${dateInput('sj', S.boot.today)}<button class="main wide">Add staff</button></form>${admin ? staffTables(list) : ''}`;
+    <label for="sj">Joining date</label>${dateInput('sj', S.boot.today)}<button class="main wide">Add staff</button></form>${admin ? '<div id="sl"></div>' : ''}`;
   on('#af', async (el, e) => {
     e.preventDefault();
     const r = await api('addStaff', { name: $('#sn').value, joined: readDate('sj') });
-    await pageStaff(); toast(`${r.name} added`);
+    dataChanged(); toast(`${r.name} added`); await nav(pageStaff)();
   }, 'submit');
   if (!admin) return;
-  on('[data-rm]', async el => {
-    const p = list[el.dataset.rm], v = prompt(`Last working date of ${p.name} (DD-MM-YYYY)`, dmy(S.boot.today));
-    if (v === null) return;
-    if (!iso(v)) throw new Error('Enter the date as DD-MM-YYYY');
-    const l = await api('removeStaff', { name: p.name, lastDate: iso(v) }); await pageStaff(l); toast(`${p.name} removed after ${v}`);
-  });
-  on('[data-re]', async el => {
-    const p = list[el.dataset.re], v = prompt(`Rejoining date of ${p.name} (DD-MM-YYYY)`, dmy(S.boot.today));
-    if (v === null) return;
-    if (!iso(v)) throw new Error('Enter the date as DD-MM-YYYY');
-    const l = await api('rejoinStaff', { name: p.name, date: iso(v) }); await pageStaff(l); toast(`${p.name} rejoined`);
-  });
+  const box = $('#sl');
+  const render = list => {
+    box.innerHTML = staffTables(list);
+    const done = (l, msg) => { dataChanged(); C.set('staffList', { d: l, at: Date.now() }); render(l); toast(msg); };
+    on('[data-rm]', async el => {
+      const p = list[el.dataset.rm], v = prompt(`Last working date of ${p.name} (DD-MM-YYYY)`, dmy(S.boot.today));
+      if (v === null) return;
+      if (!iso(v)) throw new Error('Enter the date as DD-MM-YYYY');
+      done(await api('removeStaff', { name: p.name, lastDate: iso(v) }), `${p.name} removed after ${v}`);
+    });
+    on('[data-re]', async el => {
+      const p = list[el.dataset.re], v = prompt(`Rejoining date of ${p.name} (DD-MM-YYYY)`, dmy(S.boot.today));
+      if (v === null) return;
+      if (!iso(v)) throw new Error('Enter the date as DD-MM-YYYY');
+      done(await api('rejoinStaff', { name: p.name, date: iso(v) }), `${p.name} rejoined`);
+    });
+  };
+  await cached('staffList', box, render);
 }
 function staffTables(list) {
   const today = S.boot.today;
@@ -275,40 +515,45 @@ function download(name, rows) {
   a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 async function pageReports() {
-  const data = await api('report');
-  if (!data.length) { view.innerHTML = '<div class="card">No month tabs found.</div>'; return; }
-  const names = [...new Set(data.flatMap(m => m.staff.map(p => p.name)))].sort();
-  let type = 'month', month = data[data.length - 1].key, person = names[0], table = null;
-  const draw = () => {
-    if (type === 'month') {
-      const m = data.find(x => x.key === month);
-      table = { title: `Attendance summary ${monthName(month)}`, file: `attendance-${month}.csv`, head: ['Staff', 'Present', 'Leave', 'Half days', 'Not marked'],
-        rows: m.staff.map(p => { const t = totals(p.marks); return [p.name, t.present, t.leave, t.half, count(p.marks.filter((x, i) => m.days[i] <= S.boot.today), '')]; }),
-        full: [['Staff', ...m.days.map(dmy), 'Present', 'Leave'], ...m.staff.map(p => { const t = totals(p.marks); return [p.name, ...p.marks.map(x => x === null ? '-' : x), t.present, t.leave]; })] };
-    } else if (type === 'year') {
-      table = { title: 'Leave days by month', file: 'leave-by-month.csv', head: ['Staff', ...data.map(m => monthName(m.key).slice(0, 3) + ' ' + m.key.slice(2, 4)), 'Total leave'],
-        rows: names.map(n => { const v = data.map(m => { const p = m.staff.find(x => x.name === n); return p && p.marks.some(Boolean) ? totals(p.marks).leave : '–'; }); return [n, ...v, v.reduce((a, b) => a + (+b || 0), 0)]; }) };
-    } else {
-      table = { title: `Attendance of ${person}`, file: 'attendance-staff.csv', head: ['Month', 'Present', 'Leave', 'Leave dates', 'Half days on'],
-        rows: data.map(m => { const p = m.staff.find(x => x.name === person); if (!p || !p.marks.some(Boolean)) return null; const t = totals(p.marks);
-          const on = c => m.days.filter((d, i) => p.marks[i] === c).map(d => d.slice(8)).join(', ');
-          return [monthName(m.key), t.present, t.leave, on('X'), on('H')]; }).filter(Boolean) };
-    }
-    view.innerHTML = `<div class="noprint"><h2>Reports</h2><div class="seg">${[['month', 'Month'], ['year', 'All months'], ['staff', 'One person']].map(([i, n]) => `<button data-r="${i}" class="${type === i ? 'on' : ''}">${n}</button>`).join('')}</div>
-      ${type === 'month' ? `<select id="rm" aria-label="Month">${data.map(m => `<option value="${m.key}" ${m.key === month ? 'selected' : ''}>${monthName(m.key)}</option>`).join('')}</select>` : ''}
-      ${type === 'staff' ? `<select id="rp" aria-label="Staff">${names.map(n => `<option ${n === person ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>` : ''}
-      <div class="row" style="margin:10px 0"><button id="csv">Download for Excel</button>${type === 'month' ? '<button id="reg">Download day-wise</button>' : ''}<button id="pr">Print</button></div></div>
-      <h3>${esc(S.boot.company)}<br>${esc(table.title)}</h3>
-      <div class="scroll"><table><thead><tr>${table.head.map((h, i) => `<th class="${i ? '' : 'name'}">${esc(h)}</th>`).join('')}</tr></thead>
-      <tbody>${table.rows.map(r => `<tr>${r.map((v, i) => `<td class="${i ? '' : 'name'}">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
-    on('[data-r]', el => { type = el.dataset.r; draw(); });
-    on('#rm', el => { month = el.value; draw(); }, 'change');
-    on('#rp', el => { person = el.value; draw(); }, 'change');
-    on('#csv', () => download(table.file, [table.head, ...table.rows]));
-    on('#reg', () => download(`register-${month}.csv`, table.full));
-    on('#pr', () => window.print());
-  };
-  draw();
+  await cached('report', view, data => {
+    if (!data.length) { view.innerHTML = '<div class="card">No month tabs found.</div>'; return; }
+    const names = [...new Set(data.flatMap(m => m.staff.map(p => p.name)))].sort();
+    const R = S.rep = S.rep || { type: 'month', month: '', person: '' };
+    if (!data.some(m => m.key === R.month)) R.month = data[data.length - 1].key;
+    if (!names.includes(R.person)) R.person = names[0];
+    let table;
+    const draw = () => {
+      if (R.type === 'month') {
+        const m = data.find(x => x.key === R.month);
+        table = { title: `Attendance summary ${monthName(R.month)}`, file: `attendance-${R.month}.csv`, head: ['Staff', 'Present', 'Leave', 'Half days', 'Not marked'],
+          rows: m.staff.map(p => { const t = totals(p.marks); return [p.name, t.present, t.leave, t.half, count(p.marks.filter((x, i) => m.days[i] <= S.boot.today), '')]; }),
+          full: [['Staff', ...m.days.map(dmy), 'Present', 'Leave'], ...m.staff.map(p => { const t = totals(p.marks); return [p.name, ...p.marks.map(x => x === null ? '-' : x), t.present, t.leave]; })] };
+      } else if (R.type === 'year') {
+        table = { title: 'Leave days by month', file: 'leave-by-month.csv', head: ['Staff', ...data.map(m => monthName(m.key).slice(0, 3) + ' ' + m.key.slice(2, 4)), 'Total leave'],
+          rows: names.map(n => { const v = data.map(m => { const p = m.staff.find(x => x.name === n); return p && p.marks.some(Boolean) ? totals(p.marks).leave : '–'; }); return [n, ...v, v.reduce((a, b) => a + (+b || 0), 0)]; }) };
+      } else {
+        table = { title: `Attendance of ${R.person}`, file: 'attendance-staff.csv', head: ['Month', 'Present', 'Leave', 'Leave dates', 'Half days on'],
+          rows: data.map(m => { const p = m.staff.find(x => x.name === R.person); if (!p || !p.marks.some(Boolean)) return null; const t = totals(p.marks);
+            const dates = c => m.days.filter((d, i) => p.marks[i] === c).map(d => d.slice(8)).join(', ');
+            return [monthName(m.key), t.present, t.leave, dates('X'), dates('H')]; }).filter(Boolean) };
+      }
+      view.innerHTML = `<div class="noprint"><h2>Reports</h2><div class="seg">${[['month', 'Month'], ['year', 'All months'], ['staff', 'One person']].map(([i, n]) => `<button data-r="${i}" class="${R.type === i ? 'on' : ''}">${n}</button>`).join('')}</div>
+        ${R.type === 'month' ? `<select id="rm" aria-label="Month">${data.map(m => `<option value="${m.key}" ${m.key === R.month ? 'selected' : ''}>${monthName(m.key)}</option>`).join('')}</select>` : ''}
+        ${R.type === 'staff' ? `<select id="rp" aria-label="Staff">${names.map(n => `<option ${n === R.person ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>` : ''}
+        <div class="row" style="margin:10px 0"><button id="csv">Download for Excel</button>${R.type === 'month' ? '<button id="reg">Download day-wise</button>' : ''}<button id="pr">Print</button></div>
+        ${unsynced() ? `<p class="muted">${unsynced()} changes are still being saved and are not in this report yet.</p>` : ''}</div>
+        <h3>${esc(S.boot.company)}<br>${esc(table.title)}</h3>
+        <div class="scroll"><table><thead><tr>${table.head.map((h, i) => `<th class="${i ? '' : 'name'}">${esc(h)}</th>`).join('')}</tr></thead>
+        <tbody>${table.rows.map(r => `<tr>${r.map((v, i) => `<td class="${i ? '' : 'name'}">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+      on('[data-r]', el => { R.type = el.dataset.r; draw(); });
+      on('#rm', el => { R.month = el.value; draw(); }, 'change');
+      on('#rp', el => { R.person = el.value; draw(); }, 'change');
+      on('#csv', () => download(table.file, [table.head, ...table.rows]));
+      on('#reg', () => download(`register-${R.month}.csv`, table.full));
+      on('#pr', () => window.print());
+    };
+    draw();
+  });
 }
 
 /* ---------- more / account ---------- */
@@ -317,38 +562,50 @@ async function pageMore() {
   view.innerHTML = `${admin ? `<h2>Manage</h2><div class="card row"><button data-s="month">New month</button><button data-s="hol">Holidays</button><button data-s="users">Users</button><button data-s="log">Change log</button></div><div id="sub"></div>` : ''}
     <h3>My account</h3>${admin ? `<form class="card" id="pf"><label for="op">Current PIN</label><input id="op" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">
     <label for="np">New PIN (6 digits)</label><input id="np" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password"><button class="wide">Change PIN</button></form>` : '<div class="card">To change your PIN, ask the admin.</div>'}
+    <button class="wide" id="slist">Sync list</button>
     ${installButton()}<button class="wide warn" id="out">Log out</button><p class="muted">Version ${APP_VERSION} · server ${esc(S.boot.version)}</p>`;
-  on('[data-s]', el => el.dataset.s === 'month' ? go('month') : SUB[el.dataset.s]());
+  on('[data-s]', el => el.dataset.s === 'month' ? go('month') : nav(SUB[el.dataset.s])());
   on('#pf', async (el, e) => {
     e.preventDefault();
     const r = await api('changePin', { oldPin: $('#op').value, newPin: $('#np').value });
     S.token = r.token; store.set('bb_token', r.token); el.reset(); toast('PIN changed');
   }, 'submit');
-  on('#out', () => logout());
+  on('#slist', () => syncList());
+  on('#out', () => logout(false));
   bindInstall();
 }
 const SUB = {
-  hol: guard(async function hol(list) {
-    list = Array.isArray(list) ? list : await api('holidays');
-    $('#sub').innerHTML = `<h3>Holidays</h3><form class="card" id="hf"><label for="hd">Date</label>${dateInput('hd', '')}<label for="hn">Name</label><input id="hn" maxlength="60" required><button class="main wide">Add holiday</button></form>
-      <div class="card">${list.map(h => `<div class="person"><span><span class="nm">${dmy(h.date)}</span><div class="muted">${esc(h.name)}</div></span><button class="small warn" data-d="${h.date}">Delete</button></div>`).join('') || 'No holidays added.'}</div>`;
-    on('#hf', async (el, e) => { e.preventDefault(); const r = await api('addHoliday', { date: readDate('hd'), name: $('#hn').value }); await SUB.hol(r.list); toast(`Holiday added; ${r.filled} blank entries marked PH`); }, 'submit');
-    on('[data-d]', async el => { if (!confirm(`Delete the holiday on ${dmy(el.dataset.d)}?`)) return; const r = await api('removeHoliday', { date: el.dataset.d }); await SUB.hol(r.list); });
-  }),
-  users: guard(async function users(list) {
-    list = Array.isArray(list) ? list : await api('users');
-    $('#sub').innerHTML = `<h3>Users</h3><form class="card" id="uf"><label for="nu">Username</label><input id="nu" autocapitalize="none" autocomplete="off" required><label for="nn">Name</label><input id="nn" maxlength="40" required>
-      <label for="nr">Access</label><select id="nr"><option value="user">User</option><option value="admin">Admin</option></select><label for="npn">PIN (6 digits)</label><input id="npn" inputmode="numeric" maxlength="6" autocomplete="off" required><button class="main wide">Add user</button></form>
-      <div class="card">${list.map((u, i) => `<div class="person"><span><span class="nm">${esc(u.name)}</span><div class="muted">${esc(u.username)} · ${esc(u.role)}${u.active ? '' : ' · disabled'}</div></span>
-      <span class="marks"><button class="small" data-p="${i}">Reset PIN</button>${u.username === S.boot.user.username ? '' : `<button class="small" data-a="${i}">${u.active ? 'Disable' : 'Enable'}</button>`}</span></div>`).join('')}</div>`;
-    on('#uf', async (el, e) => { e.preventDefault(); const l = await api('addUser', { username: $('#nu').value, name: $('#nn').value, role: $('#nr').value, pin: $('#npn').value }); await SUB.users(l); toast('User added'); }, 'submit');
-    on('[data-p]', async el => { const u = list[el.dataset.p], pin = prompt(`New 6 digit PIN for ${u.username}`); if (pin === null) return; const r = await api('resetPin', { username: u.username, pin }); if (r.token) { S.token = r.token; store.set('bb_token', r.token); } await SUB.users(r.users); toast('PIN reset'); });
-    on('[data-a]', async el => { const u = list[el.dataset.a]; await SUB.users(await api('setActive', { username: u.username, active: !u.active })); });
-  }),
-  log: guard(async () => {
-    const rows = await api('log');
-    $('#sub').innerHTML = `<h3>Change log (latest 200)</h3><div class="scroll"><table><thead><tr>${['Time', 'User', 'Action', 'Date', 'Staff', 'Old', 'New'].map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
-  })
+  async hol() {
+    const box = $('#sub');
+    const render = list => {
+      box.innerHTML = `<h3>Holidays</h3><form class="card" id="hf"><label for="hd">Date</label>${dateInput('hd', '')}<label for="hn">Name</label><input id="hn" maxlength="60" required><button class="main wide">Add holiday</button></form>
+        <div class="card">${list.map(h => `<div class="person"><span><span class="nm">${dmy(h.date)}</span><div class="muted">${esc(h.name)}</div></span><button class="small warn" data-d="${h.date}">Delete</button></div>`).join('') || 'No holidays added.'}</div>`;
+      const done = l => { dataChanged(); C.set('holidays', { d: l, at: Date.now() }); render(l); };
+      on('#hf', async (el, e) => { e.preventDefault(); const r = await api('addHoliday', { date: readDate('hd'), name: $('#hn').value }); done(r.list); toast(`Holiday added; ${r.filled} blank entries marked PH`); }, 'submit');
+      on('[data-d]', async el => { if (!confirm(`Delete the holiday on ${dmy(el.dataset.d)}?`)) return; done((await api('removeHoliday', { date: el.dataset.d })).list); });
+    };
+    await cached('holidays', box, render);
+  },
+  async users() {
+    const box = $('#sub');
+    const render = list => {
+      box.innerHTML = `<h3>Users</h3><form class="card" id="uf"><label for="nu">Username</label><input id="nu" autocapitalize="none" autocomplete="off" required><label for="nn">Name</label><input id="nn" maxlength="40" required>
+        <label for="nr">Access</label><select id="nr"><option value="user">User</option><option value="admin">Admin</option></select><label for="npn">PIN (6 digits, different for each person)</label><input id="npn" inputmode="numeric" maxlength="6" autocomplete="off" required><button class="main wide">Add user</button></form>
+        <div class="card">${list.map((u, i) => `<div class="person"><span><span class="nm">${esc(u.name)}</span><div class="muted">${esc(u.username)} · ${esc(u.role)}${u.active ? '' : ' · disabled'}</div></span>
+        <span class="marks"><button class="small" data-p="${i}">Reset PIN</button>${u.username === me() ? '' : `<button class="small" data-a="${i}">${u.active ? 'Disable' : 'Enable'}</button>`}</span></div>`).join('')}</div>`;
+      const done = l => { C.set('users', { d: l, at: Date.now() }); render(l); };
+      on('#uf', async (el, e) => { e.preventDefault(); done(await api('addUser', { username: $('#nu').value, name: $('#nn').value, role: $('#nr').value, pin: $('#npn').value })); toast('User added'); }, 'submit');
+      on('[data-p]', async el => { const u = list[el.dataset.p], pin = prompt(`New 6 digit PIN for ${u.username}`); if (pin === null) return; const r = await api('resetPin', { username: u.username, pin }); if (r.token) { S.token = r.token; store.set('bb_token', r.token); } done(r.users); toast('PIN reset'); });
+      on('[data-a]', async el => { const u = list[el.dataset.a]; done(await api('setActive', { username: u.username, active: !u.active })); });
+    };
+    await cached('users', box, render);
+  },
+  async log() {
+    const box = $('#sub');
+    await cached('log', box, rows => {
+      box.innerHTML = `<h3>Change log (latest 200)</h3><div class="scroll"><table><thead><tr>${['Time', 'User', 'Action', 'Date', 'Staff', 'Old', 'New'].map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+    });
+  }
 };
 const PAGES = { mark: pageMark, register: pageRegister, staff: pageStaff, month: pageMonth, reports: pageReports, more: pageMore };
 
@@ -362,11 +619,14 @@ function bindInstall() {
   });
 }
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); S.install = e; });
-window.addEventListener('beforeunload', e => { if (S.pending.size) { e.preventDefault(); e.returnValue = ''; } });
+// Waiting changes are kept on the phone, but warn before closing so they can be sent first.
+window.addEventListener('beforeunload', e => { if (Q.ops.some(o => o.state === 'wait' || o.state === 'send')) { sync(); e.preventDefault(); e.returnValue = ''; } });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 (guard(async () => {
   if (!S.token) return showLogin();
+  const saved = jget('bb_boot');
+  if (saved && saved.user) { start(saved); refreshBoot(); return; }   // open at once from the saved copy
   try { start(await api('boot')); }
   catch (e) { if (S.token) { view.innerHTML = '<div class="card">Could not connect.<button class="main wide" onclick="location.reload()">Try again</button></div>'; } throw e; }
 }))();

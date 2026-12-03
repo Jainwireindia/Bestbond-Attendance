@@ -4,7 +4,7 @@
 body{margin:0;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
 header{position:sticky;top:0;z-index:5;display:flex;gap:10px;align-items:center;background:var(--navy);color:#fff;padding:calc(10px + env(safe-area-inset-top)) 16px 10px}
 header small{display:block;opacity:.75;font-size:12px}
-main{max-width:1100px;margin:0 auto;padding:14px 12px 150px}
+main{max-width:1100px;margin:0 auto;padding:14px 12px 100px}
 h2{font-size:18px;margin:6px 0 12px}h3{font-size:15px;margin:18px 0 8px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
 .muted{color:var(--soft);font-size:13px}
@@ -31,7 +31,16 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid 
 .cH{background:#FDE9CF!important;border-color:var(--orange)!important;color:#7A4306!important}
 .cS{background:#E4E7EC!important;color:#475264!important}
 .cPH{background:#D6E6FA!important;border-color:#3D7BC9!important;color:#184A86!important}
-.dirty{box-shadow:0 0 0 2px var(--navy)}
+.qw{box-shadow:0 0 0 2px var(--navy),0 0 0 4px #fff,0 0 0 5px var(--orange)}
+.qf{box-shadow:0 0 0 2px #B3261E,0 0 0 4px #fff,0 0 0 5px #B3261E}
+.sync{margin-left:auto;height:34px;border-radius:17px;border:0;background:rgba(255,255,255,.14);color:#fff;font-size:13px;font-weight:600;padding:0 12px;display:flex;align-items:center;gap:6px}
+.sync.wait{background:var(--orange);color:#1d1203}
+.sync.bad{background:#B3261E;color:#fff}
+.sync i{width:12px;height:12px;border-radius:50%;border:2px solid rgba(0,0,0,.25);border-top-color:#1d1203;animation:spin .8s linear infinite}
+#sheet{position:fixed;inset:0;background:rgba(15,45,78,.45);z-index:12;display:flex;align-items:flex-end;justify-content:center}
+#sheet .panel{background:var(--bg);width:100%;max-width:640px;max-height:85vh;overflow:auto;border-radius:16px 16px 0 0;padding:14px 14px calc(20px + env(safe-area-inset-bottom))}
+#sheet h2{margin:0}
+.acts{display:flex;flex-direction:column;gap:6px;flex:none}
 .scroll{overflow:auto;border:1px solid var(--line);border-radius:10px;background:#fff;max-height:68vh}
 table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{border-bottom:1px solid var(--line);border-right:1px solid var(--line);padding:6px;text-align:center;white-space:nowrap}
@@ -40,8 +49,6 @@ th.name,td.name{position:sticky;left:0;background:#fff;text-align:left;z-index:1
 thead th.name{z-index:3;background:#EDF1F6}
 td.cell{padding:2px}
 td.cell button{width:36px;height:36px;padding:0;font-size:13px;font-weight:700}
-#savebar{position:fixed;left:0;right:0;bottom:calc(62px + env(safe-area-inset-bottom));padding:8px 12px;background:rgba(244,246,249,.96);border-top:1px solid var(--line);z-index:6}
-#savebar div{max-width:1100px;margin:0 auto;display:flex;gap:8px}#savebar .main{flex:1}
 nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#fff;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:7}
 nav button{flex:1;border:0;border-radius:0;height:61px;font-size:12px;color:var(--soft);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:0}
 nav button svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -53,4 +60,4 @@ nav button.on{color:var(--navy);font-weight:700;box-shadow:inset 0 3px 0 var(--o
 #busy{position:fixed;inset:0;background:rgba(255,255,255,.45);display:flex;align-items:center;justify-content:center;z-index:15}
 #busy span{width:36px;height:36px;border-radius:50%;border:4px solid var(--line);border-top-color:var(--navy);animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-@media print{header,nav,#savebar,.noprint,#toast{display:none!important}main{padding:0;max-width:none}.scroll{max-height:none;overflow:visible;border:0}th,td{border:1px solid #999;font-size:11px;padding:3px}@page{size:landscape;margin:10mm}}
+@media print{header,nav,#sheet,.noprint,#toast{display:none!important}main{padding:0;max-width:none}.scroll{max-height:none;overflow:visible;border:0}th,td{border:1px solid #999;font-size:11px;padding:3px}@page{size:landscape;margin:10mm}}
