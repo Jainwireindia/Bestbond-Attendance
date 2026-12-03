@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const $ = s => document.querySelector(s);
 const view = $('#view');
 const store = {
@@ -22,7 +22,7 @@ const dow = d => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(d + 
 const lastDay = k => new Date(Date.UTC(+k.slice(0, 4), +k.slice(5), 0)).toISOString().slice(0, 10);
 const monthName = k => ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][+k.slice(5) - 1] + ' ' + k.slice(0, 4);
 const isAdmin = () => S.boot && S.boot.user.role === 'admin';
-const apiUrl = () => (window.APP_CONFIG && window.APP_CONFIG.API_URL) || store.get('bb_api');
+const apiUrl = () => window.APP_CONFIG.API_URL;
 const count = (marks, c) => marks.filter(m => m === c).length;
 const totals = marks => { const h = count(marks, 'H'); return { present: count(marks, 'O') + h / 2, leave: count(marks, 'X') + h / 2, half: h, blank: count(marks, '') }; };
 
@@ -62,22 +62,19 @@ function logout() {
 function showLogin() {
   $('#top').hidden = $('#nav').hidden = true; removeSaveBar();
   view.innerHTML = `<div class="login"><img src="icons/logo.svg" alt="BB Attendance logo" width="96" height="96"><h2>BB Attendance</h2>
-  <form class="card" id="lf">${apiUrl() ? '' : `<label for="url">Web app link (first time only)</label><input id="url" placeholder="https://script.google.com/macros/s/…/exec" required>`}
-  <label for="un">Username</label><input id="un" autocomplete="username" autocapitalize="none" required>
-  <label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password" required>
+  <form class="card" id="lf"><label for="pin">Enter your PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="current-password" required>
   <button class="main wide">Log in</button></form>${installButton()}<p class="muted">Version ${APP_VERSION}</p></div>`;
   bindInstall();
   on('#lf', async (el, e) => {
     e.preventDefault();
-    if ($('#url')) {
-      const u = $('#url').value.trim();
-      if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(u)) throw new Error('The link must start with https://script.google.com and end with /exec');
-      store.set('bb_api', u);
-    }
     try {
-      const r = await api('login', { username: $('#un').value, pin: $('#pin').value });
-      S.token = r.token; store.set('bb_token', r.token); start(r.boot);
-    } catch (err) { if (!window.APP_CONFIG.API_URL && /reach the server/.test(err.message)) { store.set('bb_api', ''); showLogin(); } throw err; }
+      const r = await api('login', { pin: $('#pin').value, device: store.get('bb_device') });
+      S.token = r.token; store.set('bb_token', r.token); store.set('bb_device', r.device); start(r.boot);
+    } catch (err) {
+      if ($('#pin')) $('#pin').value = '';
+      if (/username/i.test(err.message)) throw new Error('The server is still the old version. Update Code.gs and deploy a new version.');
+      throw err;
+    }
   }, 'submit');
 }
 
@@ -318,8 +315,8 @@ async function pageReports() {
 async function pageMore() {
   const admin = isAdmin();
   view.innerHTML = `${admin ? `<h2>Manage</h2><div class="card row"><button data-s="month">New month</button><button data-s="hol">Holidays</button><button data-s="users">Users</button><button data-s="log">Change log</button></div><div id="sub"></div>` : ''}
-    <h3>My account</h3><form class="card" id="pf"><label for="op">Current PIN</label><input id="op" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">
-    <label for="np">New PIN (6 digits)</label><input id="np" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password"><button class="wide">Change PIN</button></form>
+    <h3>My account</h3>${admin ? `<form class="card" id="pf"><label for="op">Current PIN</label><input id="op" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">
+    <label for="np">New PIN (6 digits)</label><input id="np" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password"><button class="wide">Change PIN</button></form>` : '<div class="card">To change your PIN, ask the admin.</div>'}
     ${installButton()}<button class="wide warn" id="out">Log out</button><p class="muted">Version ${APP_VERSION} · server ${esc(S.boot.version)}</p>`;
   on('[data-s]', el => el.dataset.s === 'month' ? go('month') : SUB[el.dataset.s]());
   on('#pf', async (el, e) => {
@@ -369,7 +366,7 @@ window.addEventListener('beforeunload', e => { if (S.pending.size) { e.preventDe
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 (guard(async () => {
-  if (!S.token || !apiUrl()) return showLogin();
+  if (!S.token) return showLogin();
   try { start(await api('boot')); }
   catch (e) { if (S.token) { view.innerHTML = '<div class="card">Could not connect.<button class="main wide" onclick="location.reload()">Try again</button></div>'; } throw e; }
 }))();
