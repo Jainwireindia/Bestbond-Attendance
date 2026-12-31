@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2.0.1';
+const APP_VERSION = '2.1.0';
 const $ = s => document.querySelector(s);
 const view = $('#view');
 const store = {
@@ -16,8 +16,9 @@ const LOADING = '<div class="card muted">Loading…</div>';
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const dmy = iso => iso ? `${iso.slice(8)}-${iso.slice(5, 7)}-${iso.slice(0, 4)}` : '';
 function iso(text) {
-  const x = String(text).trim().match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
+  const x = String(text).trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})$/);
   if (!x) return '';
+  if (x[3].length === 2) x[3] = '20' + x[3];
   const t = new Date(Date.UTC(+x[3], x[2] - 1, +x[1]));
   return t.getUTCDate() === +x[1] && t.getUTCMonth() === x[2] - 1 ? t.toISOString().slice(0, 10) : '';
 }
@@ -33,6 +34,33 @@ const count = (marks, c) => marks.filter(m => m === c).length;
 const totals = marks => { const h = count(marks, 'H'); return { present: count(marks, 'O') + h / 2, leave: count(marks, 'X') + h / 2, half: h, blank: count(marks, '') }; };
 const hhmm = t => new Date(t).toTimeString().slice(0, 5);
 const codeText = c => c || 'blank';
+
+/** Sundays, holidays and working days of a month. A holiday is one from the Holidays list, or a day most staff have PH. */
+function monthInfo(days, marksOn, names) {
+  const sundays = [], holidays = [];
+  days.forEach((d, j) => {
+    if (dow(d) === 'Sun') return sundays.push(d);
+    const m = marksOn(j).filter(Boolean);
+    if (names[d] || count(m, 'PH') * 2 > m.length) holidays.push({ date: d, name: names[d] || 'Holiday' });
+  });
+  return { total: days.length, sundays, holidays, working: days.length - sundays.length - holidays.length, off: new Set([...sundays, ...holidays.map(h => h.date)]) };
+}
+/** One person's month. Working days = days on the register that are not a Sunday or holiday for that person. */
+function personInfo(days, marks, off, today) {
+  const t = totals(marks); let working = 0, blank = 0;
+  marks.forEach((c, i) => {
+    if (c === null || c === 'S' || c === 'PH' || (c === '' && off.has(days[i]))) return;
+    working++; if (c === '' && days[i] <= today) blank++;
+  });
+  return { ...t, working, blank, sundays: count(marks, 'S'), holidays: count(marks, 'PH') };
+}
+const tile = (n, label, cls = '') => `<div class="tile ${cls}"><b>${n}</b><span>${label}</span></div>`;
+function monthTiles(x) {
+  return `<div class="tiles">${tile(x.total, 'Total days')}${tile(x.working, 'Working days', 'cO')}${tile(x.sundays.length, 'Sundays', 'cS')}${tile(x.holidays.length, 'Holidays', 'cPH')}</div>
+    ${x.holidays.length ? `<p class="muted">Holidays: ${x.holidays.map(h => `${dmy(h.date)} ${esc(h.name)}`).join(', ')}</p>` : ''}`;
+}
+const HALF_NOTE = 'Note: half days are included. Each half day is counted as 0.5 in Present and 0.5 in Leave.';
+const nameLink = n => `<button class="lnk" data-person="${esc(n)}">${esc(n)}</button>`;
 
 function toast(msg, bad) {
   const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
@@ -64,12 +92,63 @@ const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(
 const phone = () => window.AndroidApp || null;
 function setToken(t) { S.token = t || ''; store.set('bb_token', S.token); }
 
-function dateInput(id, value) { return `<input id="${id}" class="date" inputmode="numeric" maxlength="10" placeholder="DD-MM-YYYY" value="${dmy(value)}" autocomplete="off">`; }
+/* ---------- dates: type DD-MM-YYYY, or choose from a Sunday to Saturday calendar ---------- */
+const CAL_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4"/></svg>';
+function dateInput(id, value) {
+  return `<span class="datebox"><input id="${id}" class="date" inputmode="numeric" maxlength="10" placeholder="DD-MM-YYYY" value="${dmy(value)}" autocomplete="off"><button type="button" class="calb" data-cal="${id}" aria-label="Choose from calendar">${CAL_ICON}</button></span>`;
+}
+// The first click selects the whole date, so typing starts a new one; a second click places the cursor.
+let dateFresh = null;
+document.addEventListener('focusin', e => { dateFresh = e.target.classList.contains('date') ? e.target : null; });
+document.addEventListener('click', e => { if (e.target === dateFresh) e.target.select(); dateFresh = null; });
+/** Redraws a page without losing a date that is being typed. */
+function keepTyping(draw) {
+  const a = document.activeElement, id = a && a.classList && a.classList.contains('date') ? a.id : '';
+  const v = id && a.value, from = id && a.selectionStart, to = id && a.selectionEnd;
+  draw();
+  const b = id && $('#' + id);
+  if (b && b !== a) { b.value = v; b.focus(); b.setSelectionRange(from, to); dateFresh = null; }
+}
 document.addEventListener('input', e => {
-  if (!e.target.classList.contains('date') || (e.inputType || '').startsWith('delete')) return;
-  const d = e.target.value.replace(/\D/g, '').slice(0, 8);
-  e.target.value = [d.slice(0, 2), d.slice(2, 4), d.slice(4)].filter(Boolean).join('-') + (d.length === 2 || d.length === 4 ? '-' : '');
+  const t = e.target;
+  if (!t.classList.contains('date') || (e.inputType || '').startsWith('delete')) return;
+  if (t.selectionStart !== t.value.length) return;   // correcting in the middle: leave the rest alone
+  if (/^\d{1,2}[-/.]\d{0,2}([-/.]\d{0,4})?$/.test(t.value) && !/^\d\d-\d\d\d*$/.test(t.value)) return;   // typed with its own separators
+  const d = t.value.replace(/\D/g, '').slice(0, 8);
+  t.value = [d.slice(0, 2), d.slice(2, 4), d.slice(4)].filter(Boolean).join('-') + (d.length === 2 || d.length === 4 ? '-' : '');
 });
+document.addEventListener('focusout', e => { if (e.target.classList.contains('date')) { const v = iso(e.target.value); if (v) e.target.value = dmy(v); } });
+
+/** Month as weeks from Sunday to Saturday; cell(date) gives the HTML of one day. */
+function calGrid(key, cell) {
+  const first = new Date(key + '-01T00:00:00Z').getUTCDay(), n = +lastDay(key).slice(8);
+  let out = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(d => `<b>${d}</b>`).join('') + '<span></span>'.repeat(first);
+  for (let i = 1; i <= n; i++) out += cell(`${key}-${String(i).padStart(2, '0')}`);
+  return out;
+}
+const prevMonth = k => addDays(k + '-01', -1).slice(0, 7);
+function calClose() { const c = $('#cal'); if (c) c.remove(); return !!c; }
+function calOpen(id) {
+  calClose();
+  const input = $('#' + id), now = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10), chosen = iso(input.value);
+  let key = (chosen || now).slice(0, 7);
+  const c = document.createElement('div'); c.id = 'cal'; c.setAttribute('role', 'dialog'); c.setAttribute('aria-label', 'Calendar');
+  document.body.append(c);
+  const draw = () => {
+    c.innerHTML = `<div class="calbox"><div class="row between"><button type="button" data-go="${prevMonth(key)}" aria-label="Previous month">‹</button><strong>${monthName(key)}</strong><button type="button" data-go="${nextMonth(key)}" aria-label="Next month">›</button></div>
+      <div class="calg pick">${calGrid(key, d => `<button type="button" data-day="${d}" class="${d === chosen ? 'sel' : ''}${d === now ? ' now' : ''}">${+d.slice(8)}</button>`)}</div>
+      <div class="row between"><button type="button" data-day="${now}">Today</button><button type="button" data-x="1">Close</button></div></div>`;
+  };
+  c.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (e.target === c || (b && b.dataset.x)) return calClose();
+    if (b && b.dataset.go) { key = b.dataset.go; draw(); }
+    if (b && b.dataset.day) { input.value = dmy(b.dataset.day); calClose(); input.dispatchEvent(new Event('pick')); }
+  });
+  draw();
+}
+document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('[data-cal]'); if (b) calOpen(b.dataset.cal); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') calClose(); });
 const readDate = id => { const v = iso($('#' + id).value); if (!v) throw new Error('Enter the date as DD-MM-YYYY'); return v; };
 const on = (sel, fn, ev = 'click') => document.querySelectorAll(sel).forEach(el => el.addEventListener(ev, guard(e => fn(el, e))));
 
@@ -91,7 +170,12 @@ function absorb(data, startedAt) {
 function setCell(d, n, code, quiet) {
   const day = DB.days.get(d);
   if (day && (n in day.cells || code)) day.cells[n] = code;
+  patchReport(d, n, code);
   if (!quiet) keepCache();
+}
+function patchReport(d, n, code) {
+  const hit = C.get('report'), m = hit && hit.d.find(x => x.key === d.slice(0, 7)), p = m && m.staff.find(x => x.name === n);
+  if (p) p.marks[+d.slice(8) - 1] = code;
 }
 /** What to ask the server for: whole months. */
 function spans(from, to) {
@@ -130,7 +214,7 @@ function retryCard(box, screen) {
 async function loadRange(from, to, box, render) {
   const screen = S.screen, sp = spans(from, to);
   const stale = sp.some(([f, t]) => !(Date.now() - (DB.at.get(f + '|' + t) || 0) < FRESH));
-  const show = () => { if (S.screen !== screen) return; S.redraw = render; render(); };
+  const show = () => { if (S.screen !== screen) return; S.redraw = () => keepTyping(render); keepTyping(render); };
   if (covered(from, to)) {
     show();
     if (!stale) return;
@@ -163,7 +247,11 @@ function keepCache() {
 const C = new Map();
 async function cached(action, box, render) {
   const screen = S.screen, hit = C.get(action);
-  const get = () => api(action, {}, true).then(d => { C.set(action, { d, at: Date.now() }); return d; });
+  const get = () => { const started = Date.now(); return api(action, {}, true).then(d => {
+    C.set(action, { d, at: Date.now() });
+    if (action === 'report') Q.done.forEach(o => { if (o.at > started) patchReport(o.date, o.name, o.now); });
+    return d;
+  }); };
   if (hit) {
     render(hit.d);
     if (Date.now() - hit.at < FRESH) return;
@@ -302,17 +390,18 @@ function logout(expired) {
 function showLogin() {
   $('#top').hidden = $('#nav').hidden = true; $('#sheet').hidden = true;
   view.innerHTML = `<div class="login"><img src="icons/logo.svg" alt="BB Attendance logo" width="96" height="96"><h2>BB Attendance</h2>
-  <form class="card" id="lf"><label for="pin">Enter your PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]{5,6}" maxlength="6" autocomplete="current-password" required>
+  <form class="card" id="lf"><label for="un">Username</label><input id="un" maxlength="20" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" value="${esc(store.get('bb_user'))}" required><label for="pin">PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]{5,6}" maxlength="6" autocomplete="current-password" required>
   <button class="main wide">Log in</button></form>${installButton()}<p class="muted">Version ${APP_VERSION}</p></div>`;
   bindInstall();
   on('#lf', async (el, e) => {
     e.preventDefault();
     try {
-      const r = await api('login', { pin: $('#pin').value, device: store.get('bb_device') });
-      setToken(r.token); store.set('bb_device', r.device); start(r.boot);
+      const r = await api('login', { username: $('#un').value, pin: $('#pin').value, device: store.get('bb_device') });
+      setToken(r.token); store.set('bb_device', r.device); store.set('bb_user', r.user.username);
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});   // keep the login
+      start(r.boot);
     } catch (err) {
       if ($('#pin')) $('#pin').value = '';
-      if (/username/i.test(err.message)) throw new Error('The server is still the old version. Update Code.gs and deploy a new version.');
       throw err;
     }
   }, 'submit');
@@ -369,7 +458,7 @@ async function refreshBoot() {
 const go = guard(async tab => {
   S.tab = tab; S.screen++; S.redraw = null; view.innerHTML = '';
   $('#nav').innerHTML = tabs().map(([id, name]) => `<button data-t="${id}" class="${id === tab ? 'on' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[id]}</svg>${name}</button>`).join('');
-  on('#nav button', el => go(el.dataset.t));
+  on('#nav button', el => { S.from = ''; go(el.dataset.t); });
   window.scrollTo(0, 0);
   await PAGES[tab]();
 });
@@ -385,7 +474,8 @@ async function pageMark() {
   view.innerHTML = `<div class="seg"><button data-m="day" class="${S.mode === 'day' ? 'on' : ''}">Day</button><button data-m="week" class="${S.mode === 'week' ? 'on' : ''}">Week</button></div><div id="body"></div>`;
   on('.seg button', el => { S.mode = el.dataset.m; return nav(pageMark)(); });
   if (S.mode === 'day') return markDay();
-  return grid($('#body'), addDays(S.date, -6), S.date, true);
+  const sun = addDays(S.date, -new Date(S.date + 'T00:00:00Z').getUTCDay());   // calendar week, Sunday to Saturday
+  return grid($('#body'), sun, addDays(sun, 6), true);
 }
 
 async function markDay() {
@@ -403,14 +493,16 @@ async function markDay() {
       ${!day.created ? `<div class="card">This month has not been created yet.${isAdmin() ? `<button class="main wide" id="mk">Create ${monthName(d.slice(0, 7))}</button>` : ' Ask the admin to create it.'}</div>` :
         !data.staff.length ? '<div class="card">No staff on the register for this date.</div>' : `
       <button class="wide" id="all" style="margin:0 0 10px">Mark all blank as present</button>
-      <div class="card">${data.staff.map((p, i) => `<div class="person"><span class="nm">${esc(p.name)}</span><span class="marks">${
+      <div class="card">${data.staff.map((p, i) => `<div class="person"><span class="nm">${nameLink(p.name)}</span><span class="marks">${
         locked(p.cells[0]) ? `<button class="c${p.cells[0]}" disabled>${p.cells[0]}</button>` :
         codes.map(c => `<button data-i="${i}" data-c="${c}" aria-pressed="${marks[i] === c}" class="${marks[i] === c ? 'c' + c + qState(d, p.name) : ''}">${c}</button>`).join('')}</span></div>`).join('')}</div>
-      <p class="muted">Present ${t.present} · Leave ${t.leave} · Not marked ${t.blank}<br>O present · X leave · H half day · S Sunday · PH holiday. Tap a selected mark again to clear it.</p>${HINT}`}`;
+      <p class="muted">Present ${t.present} · Leave ${t.leave} · Not marked ${t.blank}<br>${HALF_NOTE}<br>O present · X leave · H half day · S Sunday · PH holiday. Tap a selected mark again to clear it.</p>${HINT}`}`;
     const move = n => { S.date = n; return nav(markDay)(); };
     on('#prev', () => move(addDays(d, -1)));
     on('#next', () => move(addDays(d, 1)));
     on('#gobtn', () => move(readDate('jump')));
+    on('#jump', () => move(readDate('jump')), 'pick');
+    on('#jump', (el, e) => { if (e.key === 'Enter') return move(readDate('jump')); }, 'keydown');
     on('#mk', () => makeMonth(d.slice(0, 7), nav(markDay)));
     on('.marks button[data-i]', el => {
       const p = data.staff[el.dataset.i], now = shown(d, p.name, p.cells[0]);
@@ -427,24 +519,25 @@ async function grid(box, from, to, canMove) {
     const data = build(from, to);
     const old = box.querySelector('.scroll'), pos = old ? [old.scrollLeft, old.scrollTop] : [0, 0];
     const week = data.days.length <= 7;
-    box.innerHTML = `${canMove ? `<div class="row between" style="margin-bottom:8px"><button id="wprev">‹ Earlier</button><button id="wnext">Later ›</button></div>` : ''}
+    const info = week ? null : monthInfo(data.days.map(x => x.date), j => data.staff.map(p => p.cells[j]), Object.fromEntries(data.days.filter(x => x.holiday).map(x => [x.date, x.holiday])));
+    box.innerHTML = `${info ? monthTiles(info) : ''}${canMove ? `<div class="row between" style="margin-bottom:8px"><button id="wprev">‹ Earlier</button><button id="wnext">Later ›</button></div>` : ''}
     <p class="muted">${dmy(data.days[0].date)} to ${dmy(data.days[data.days.length - 1].date)}. Tap a box to change it.</p>
     ${data.days.some(x => !x.created) ? '<p class="card">Some dates belong to a month that has not been created yet.</p>' : ''}
     <div class="scroll"><table><thead><tr><th class="name">Staff</th>${data.days.map(x => `<th title="${esc(x.holiday)}">${week ? x.date.slice(8) + '-' + x.date.slice(5, 7) : x.date.slice(8)}<br><span class="muted">${dow(x.date)}</span></th>`).join('')}<th>Present</th><th>Leave</th></tr></thead>
     <tbody>${data.staff.map((p, i) => {
       const marks = p.cells.map((c, j) => c === null ? null : shown(data.days[j].date, p.name, c)), t = totals(marks);
-      return `<tr><td class="name">${esc(p.name)}</td>${p.cells.map((c, j) => {
+      return `<tr><td class="name">${nameLink(p.name)}</td>${p.cells.map((c, j) => {
         if (c === null) return '<td class="muted">–</td>';
         const dt = data.days[j].date, m = marks[j];
         return `<td class="cell"><button data-i="${i}" data-j="${j}" aria-label="${esc(p.name)} ${dmy(dt)} ${m || 'blank'}" class="${m ? 'c' + m : ''}${qState(dt, p.name)}" ${locked(c) ? 'disabled' : ''}>${esc(m)}</button></td>`;
       }).join('')}<td><b>${t.present}</b></td><td><b>${t.leave}</b></td></tr>`;
-    }).join('')}</tbody></table></div>${HINT}`;
-    const s = box.querySelector('.scroll'); s.scrollLeft = old ? pos[0] : (week ? s.scrollWidth : 0); s.scrollTop = pos[1];
+    }).join('')}</tbody></table></div><p class="muted">${HALF_NOTE}</p>${HINT}`;
+    const s = box.querySelector('.scroll'); s.scrollLeft = old ? pos[0] : (week && new Date(S.date + 'T00:00:00Z').getUTCDay() > 3 ? s.scrollWidth : 0); s.scrollTop = pos[1];
     on('td.cell button', el => {
       const p = data.staff[el.dataset.i], saved = p.cells[el.dataset.j], dt = data.days[el.dataset.j].date;
       change(dt, p.name, saved, cycle(shown(dt, p.name, saved))); render();
     });
-    const shift = n => { S.date = addDays(to, n); return nav(pageMark)(); };
+    const shift = n => { S.date = addDays(S.date, n); return nav(pageMark)(); };
     on('#wprev', () => shift(-7)); on('#wnext', () => shift(7));
   };
   await loadRange(from, to, box, render);
@@ -495,36 +588,45 @@ async function pageStaff() {
   const render = list => {
     box.innerHTML = staffTables(list);
     const done = (l, msg) => { dataChanged(); C.set('staffList', { d: l, at: Date.now() }); render(l); toast(msg); };
-    on('[data-rm]', async el => {
-      const p = list[el.dataset.rm], v = prompt(`Last working date of ${p.name} (DD-MM-YYYY)`, dmy(S.boot.today));
-      if (v === null) return;
-      if (!iso(v)) throw new Error('Enter the date as DD-MM-YYYY');
-      done(await api('removeStaff', { name: p.name, lastDate: iso(v) }), `${p.name} removed after ${v}`);
-    });
+    on('[data-rm]', async el => { const l = await leaveOrRejoin(list[el.dataset.rm]); if (l) render(l); });
     on('[data-fx]', async el => {
       const p = list[el.dataset.fx];
       if (!confirm(`Delete the saved face of ${p.name}? It can be added again on the scan phone.`)) return;
       done(await api('deleteFace', { name: p.name }), `Face of ${p.name} deleted`);
     });
-    on('[data-re]', async el => {
-      const p = list[el.dataset.re], v = prompt(`Rejoining date of ${p.name} (DD-MM-YYYY)`, dmy(S.boot.today));
-      if (v === null) return;
-      if (!iso(v)) throw new Error('Enter the date as DD-MM-YYYY');
-      done(await api('rejoinStaff', { name: p.name, date: iso(v) }), `${p.name} rejoined`);
-    });
+    on('[data-re]', async el => { const l = await leaveOrRejoin(list[el.dataset.re]); if (l) render(l); });
   };
   await cached('staffList', box, render);
 }
 function staffTables(list) {
   const today = S.boot.today;
-  const line = (p, i) => `<div class="person"><span><span class="nm">${esc(p.name)}</span><div class="muted">Joined ${dmy(p.joined) || '–'}${p.left ? ' · Last day ' + dmy(p.left) : ''} · ${p.face ? 'Face added' : '<b>No face yet</b>'}</div></span>
+  const line = (p, i) => `<div class="person"><span><span class="nm">${nameLink(p.name)}</span><div class="muted">Joined ${dmy(p.joined) || '–'}${p.left ? ' · Last day ' + dmy(p.left) : ''} · ${p.face ? 'Face added' : '<b>No face yet</b>'}</div></span>
     ${p.face ? `<button class="small" data-fx="${i}">Delete face</button>` : ''}${p.left ? `<button class="small" data-re="${i}">Rejoin</button>` : `<button class="small warn" data-rm="${i}">Remove</button>`}</div>`;
   const now = list.map((p, i) => (!p.left || p.left >= today) ? line(p, i) : '').join('');
   const gone = list.map((p, i) => (p.left && p.left < today) ? line(p, i) : '').join('');
   return `<h3>Current staff</h3><div class="card">${now || 'None'}</div><h3>Left</h3><div class="card">${gone || 'None'}</div><p class="muted">Removing keeps all past attendance.</p>`;
 }
 
-/* ---------- reports (admin) ---------- */
+/** A click on a name anywhere opens that person's calendar. */
+document.addEventListener('click', e => {
+  const b = e.target.closest && e.target.closest('[data-person]'); if (!b || !S.boot) return;
+  if (S.tab !== 'reports' || !S.rep || S.rep.type !== 'staff') S.from = S.tab === 'reports' ? 'rep:' + S.rep.type : S.tab;
+  const month = S.tab === 'register' ? S.month : S.tab === 'mark' ? S.date.slice(0, 7) : S.rep ? S.rep.month : '';
+  S.rep = { type: 'staff', month, person: b.dataset.person };
+  go('reports');
+});
+/** Asks for a date and removes or rejoins a person. Returns the new staff list, or null. */
+async function leaveOrRejoin(p) {
+  const v = prompt(p.left ? `Rejoining date of ${p.name} (DD-MM-YYYY)` : `Last working date of ${p.name} (DD-MM-YYYY)`, dmy(S.boot.today));
+  if (v === null) return null;
+  if (!iso(v)) throw new Error('Enter the date as DD-MM-YYYY');
+  const l = p.left ? await api('rejoinStaff', { name: p.name, date: iso(v) }) : await api('removeStaff', { name: p.name, lastDate: iso(v) });
+  dataChanged(); C.set('staffList', { d: l, at: Date.now() });
+  toast(p.left ? `${p.name} rejoined` : `${p.name} removed after ${dmy(iso(v))}`);
+  return l;
+}
+
+/* ---------- reports ---------- */
 function download(name, rows) {
   const cell = v => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
   const blob = new Blob(['\ufeff' + rows.map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' });
@@ -534,43 +636,77 @@ function download(name, rows) {
 async function pageReports() {
   await cached('report', view, data => {
     if (!data.length) { view.innerHTML = '<div class="card">No month tabs found.</div>'; return; }
-    const names = [...new Set(data.flatMap(m => m.staff.map(p => p.name)))].sort();
+    const names = [...new Set(data.flatMap(m => m.staff.map(p => p.name)))].sort(), today = S.boot.today;
     const R = S.rep = S.rep || { type: 'month', month: '', person: '' };
     if (!data.some(m => m.key === R.month)) R.month = thisMonth(data);
     if (!names.includes(R.person)) R.person = names[0];
+    const infos = new Map(data.map(m => [m.key, monthInfo(m.days, j => m.staff.map(p => p.marks[j]), Object.fromEntries((m.holidays || []).map(h => [h.date, h.name])))]));
+    const marksOf = (m, p) => p.marks.map((c, i) => c === null ? null : shown(m.days[i], p.name, c));       // with changes still being saved
     let table;
     const draw = () => {
+      const m = data.find(x => x.key === R.month), info = infos.get(R.month);
+      let top = '';
       if (R.type === 'month') {
-        const m = data.find(x => x.key === R.month);
-        table = { title: `Attendance summary ${monthName(R.month)}`, file: `attendance-${R.month}.csv`, head: ['Staff', 'Present', 'Leave', 'Half days', 'Not marked'],
-          rows: m.staff.map(p => { const t = totals(p.marks); return [p.name, t.present, t.leave, t.half, count(p.marks.filter((x, i) => m.days[i] <= S.boot.today), '')]; }),
-          full: [['Staff', ...m.days.map(dmy), 'Present', 'Leave'], ...m.staff.map(p => { const t = totals(p.marks); return [p.name, ...p.marks.map(x => x === null ? '-' : x), t.present, t.leave]; })] };
+        table = { title: `Attendance summary ${monthName(R.month)}`, file: `attendance-${R.month}.csv`, head: ['Staff', 'Working days', 'Present', 'Leave', 'Half days', 'Not marked'],
+          rows: m.staff.map(p => { const t = personInfo(m.days, marksOf(m, p), info.off, today); return [p.name, t.working, t.present, t.leave, t.half, t.blank]; }),
+          foot: [[], ['Total days', info.total], ['Working days', info.working], ['Sundays', info.sundays.length], ['Holidays', info.holidays.length], ...info.holidays.map(h => ['Holiday ' + dmy(h.date), h.name])],
+          full: [['Staff', ...m.days.map(dmy), 'Present', 'Leave'], ...m.staff.map(p => { const k = marksOf(m, p), t = totals(k); return [p.name, ...k.map(x => x === null ? '-' : x), t.present, t.leave]; })] };
+        top = monthTiles(info);
       } else if (R.type === 'year') {
-        table = { title: 'Leave days by month', file: 'leave-by-month.csv', head: ['Staff', ...data.map(m => monthName(m.key).slice(0, 3) + ' ' + m.key.slice(2, 4)), 'Total leave'],
-          rows: names.map(n => { const v = data.map(m => { const p = m.staff.find(x => x.name === n); return p && p.marks.some(Boolean) ? totals(p.marks).leave : '–'; }); return [n, ...v, v.reduce((a, b) => a + (+b || 0), 0)]; }) };
+        table = { title: 'Leave days by month', file: 'leave-by-month.csv', head: ['Staff', ...data.map(x => monthName(x.key).slice(0, 3) + ' ' + x.key.slice(2, 4)), 'Total leave'],
+          rows: names.map(n => { const v = data.map(x => { const p = x.staff.find(y => y.name === n); return p && p.marks.some(Boolean) ? totals(marksOf(x, p)).leave : '–'; }); return [n, ...v, v.reduce((a, b) => a + (+b || 0), 0)]; }) };
       } else {
-        table = { title: `Attendance of ${R.person}`, file: 'attendance-staff.csv', head: ['Month', 'Present', 'Leave', 'Leave dates', 'Half days on'],
-          rows: data.map(m => { const p = m.staff.find(x => x.name === R.person); if (!p || !p.marks.some(Boolean)) return null; const t = totals(p.marks);
-            const dates = c => m.days.filter((d, i) => p.marks[i] === c).map(d => d.slice(8)).join(', ');
-            return [monthName(m.key), t.present, t.leave, dates('X'), dates('H')]; }).filter(Boolean) };
+        table = { title: `Attendance of ${R.person}`, file: 'attendance-staff.csv', head: ['Month', 'Working days', 'Present', 'Leave', 'Half days', 'Not marked', 'Leave dates', 'Half days on'],
+          rows: data.map(x => { const p = x.staff.find(y => y.name === R.person); if (!p || !p.marks.some(Boolean)) return null;
+            const k = marksOf(x, p), t = personInfo(x.days, k, infos.get(x.key).off, today), dates = c => x.days.filter((d, i) => k[i] === c).map(d => d.slice(8)).join(', ');
+            return [monthName(x.key), t.working, t.present, t.leave, t.half, t.blank, dates('X'), dates('H')]; }).filter(Boolean) };
+        top = personCalendar(m, info, R.person, marksOf);
       }
-      view.innerHTML = `<div class="noprint"><h2>Reports</h2><div class="seg">${[['month', 'Month'], ['year', 'All months'], ['staff', 'One person']].map(([i, n]) => `<button data-r="${i}" class="${R.type === i ? 'on' : ''}">${n}</button>`).join('')}</div>
-        ${R.type === 'month' ? `<select id="rm" aria-label="Month">${data.map(m => `<option value="${m.key}" ${m.key === R.month ? 'selected' : ''}>${monthName(m.key)}</option>`).join('')}</select>` : ''}
-        ${R.type === 'staff' ? `<select id="rp" aria-label="Staff">${names.map(n => `<option ${n === R.person ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>` : ''}
-        <div class="row" style="margin:10px 0"><button id="csv">Download for Excel</button>${R.type === 'month' ? '<button id="reg">Download day-wise</button>' : ''}<button id="pr">Print</button></div>
-        ${unsynced() ? `<p class="muted">${unsynced()} changes are still being saved and are not in this report yet.</p>` : ''}</div>
-        <h3>${esc(S.boot.company)}<br>${esc(table.title)}</h3>
-        <div class="scroll"><table><thead><tr>${table.head.map((h, i) => `<th class="${i ? '' : 'name'}">${esc(h)}</th>`).join('')}</tr></thead>
-        <tbody>${table.rows.map(r => `<tr>${r.map((v, i) => `<td class="${i ? '' : 'name'}">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
-      on('[data-r]', el => { R.type = el.dataset.r; draw(); });
+      const link = R.type !== 'staff';
+      view.innerHTML = `<div class="noprint">${S.from && R.type === 'staff' ? '<button id="rback" class="small">‹ Back</button>' : ''}<h2>Reports</h2><div class="seg">${[['month', 'Month'], ['year', 'All months'], ['staff', 'One person']].map(([i, n]) => `<button data-r="${i}" class="${R.type === i ? 'on' : ''}">${n}</button>`).join('')}</div>
+        ${R.type === 'staff' ? `<select id="rp" aria-label="Staff">${names.map(n => `<option ${n === R.person ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select><div id="pinfo"></div>` : ''}
+        ${R.type !== 'year' ? `<div class="row" style="flex-wrap:nowrap;margin-top:8px"><button data-mv="${prevMonth(R.month)}" aria-label="Previous month" ${data.some(x => x.key === prevMonth(R.month)) ? '' : 'disabled'}>‹</button><select id="rm" aria-label="Month">${data.map(x => `<option value="${x.key}" ${x.key === R.month ? 'selected' : ''}>${monthName(x.key)}</option>`).join('')}</select><button data-mv="${nextMonth(R.month)}" aria-label="Next month" ${data.some(x => x.key === nextMonth(R.month)) ? '' : 'disabled'}>›</button></div>` : ''}
+        <div class="row" style="margin:10px 0"><button id="csv">Download for Excel</button>${R.type === 'month' ? '<button id="reg">Download day-wise</button>' : ''}<button id="pr">Print</button>${R.type === 'staff' && isAdmin() ? '<button id="addnew">Add person</button>' : ''}</div>
+        ${unsynced() ? `<p class="muted">${unsynced()} changes are still being saved.</p>` : ''}</div>
+        <h3>${esc(S.boot.company)}<br>${esc(table.title)}</h3>${top}
+        ${R.type === 'staff' ? '<h3>All months</h3>' : ''}<div class="scroll"><table><thead><tr>${table.head.map((h, i) => `<th class="${i ? '' : 'name'}">${esc(h)}</th>`).join('')}</tr></thead>
+        <tbody>${table.rows.map(r => `<tr>${r.map((v, i) => `<td class="${i ? '' : 'name'}">${!i && link ? nameLink(v) : esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+        <p class="muted">${HALF_NOTE}</p>${link ? '<p class="muted noprint">Click a name to see that person\'s calendar.</p>' : ''}`;
+      on('#rback', () => { const f = S.from; S.from = ''; if (f.startsWith('rep:')) { R.type = f.slice(4); draw(); } else return go(f); });
+      on('[data-r]', el => { R.type = el.dataset.r; S.from = ''; draw(); });
       on('#rm', el => { R.month = el.value; draw(); }, 'change');
+      on('[data-mv]', el => { R.month = el.dataset.mv; draw(); });
       on('#rp', el => { R.person = el.value; draw(); }, 'change');
-      on('#csv', () => download(table.file, [table.head, ...table.rows]));
-      on('#reg', () => download(`register-${R.month}.csv`, table.full));
+      on('[data-open]', el => { S.date = el.dataset.open; S.mode = 'day'; S.from = ''; return go('mark'); });
+      on('#csv', () => download(table.file, [table.head, ...table.rows, ...(table.foot || []), [], [HALF_NOTE]]));
+      on('#reg', () => download(`register-${R.month}.csv`, [...table.full, [], [HALF_NOTE]]));
       on('#pr', () => window.print());
+      on('#addnew', () => go('staff'));
+      if (R.type === 'staff' && isAdmin()) personStaff(R.person);
     };
     draw();
   });
+}
+/** One person's month as a Sunday to Saturday calendar, with the overview above it. */
+function personCalendar(m, info, name, marksOf) {
+  const p = m.staff.find(x => x.name === name);
+  if (!p) return `<div class="card">${esc(name)} is not on the ${monthName(m.key)} register.</div>`;
+  const k = marksOf(m, p), t = personInfo(m.days, k, info.off, S.boot.today), done = t.present + t.leave;
+  const word = { O: 'Present', X: 'Leave', H: 'Half day', S: 'Sunday', PH: 'Holiday' };
+  return `<h3>${monthName(m.key)}</h3><div class="tiles">${tile(t.working, 'Working days')}${tile(t.present, 'Present', 'cO')}${tile(t.leave, 'Leave', 'cX')}${tile(t.half, 'Half days', 'cH')}${tile(t.holidays, 'Holidays', 'cPH')}${tile(t.blank, 'Not marked')}${tile(done ? Math.round(t.present / done * 100) + '%' : '–', 'Attendance')}</div>
+    <div class="calg month">${calGrid(m.key, d => { const c = k[+d.slice(8) - 1];
+      return `<button data-open="${d}" class="${c ? 'c' + c : ''}${d === S.boot.today ? ' now' : ''}" ${c === null ? 'disabled' : ''} aria-label="${dmy(d)} ${c === null ? 'not on the register' : word[c] || 'not marked'}"><i>${+d.slice(8)}</i><strong>${c === null ? '' : esc(c)}</strong><small>${c === null ? '' : word[c] || ''}</small></button>`; })}</div>
+    <p class="muted noprint">Click a day to open it in Mark.</p>`;
+}
+/** Joining details with Remove or Rejoin, for the admin. */
+async function personStaff(name) {
+  const draw = list => {
+    const box = $('#pinfo'), p = list.find(x => x.name === name);
+    if (!box || !p || S.rep.person !== name) return;
+    box.innerHTML = `<div class="card row between" style="margin:8px 0 0"><span class="muted">Joined ${dmy(p.joined) || '–'}${p.left ? ` · Last day ${dmy(p.left)}` : ''} · ${p.face ? 'Face added' : 'No face yet'}</span><button class="small ${p.left ? '' : 'warn'}" id="plr">${p.left ? 'Rejoin' : 'Remove'}</button></div>`;
+    on('#plr', async () => { if (await leaveOrRejoin(p)) await go('reports'); });
+  };
+  await cached('staffList', null, draw).catch(() => {});
 }
 
 /* ---------- more / account ---------- */
@@ -641,13 +777,13 @@ const SUB = {
     const box = $('#sub');
     const render = list => {
       box.innerHTML = `<h3>Users</h3><form class="card" id="uf"><label for="nu">Username</label><input id="nu" autocapitalize="none" autocomplete="off" required><label for="nn">Name</label><input id="nn" maxlength="40" required>
-        <label for="nr">Access</label><select id="nr"><option value="management">Management (marks and reports)</option><option value="admin">Admin</option></select><label for="npn" id="npl">PIN (5 digits, different for each person)</label><input id="npn" inputmode="numeric" maxlength="5" autocomplete="off" required><button class="main wide">Add user</button></form>
+        <label for="nr">Access</label><select id="nr"><option value="management">Management (marks and reports)</option><option value="admin">Admin</option></select><label for="npn" id="npl">PIN (5 digits)</label><input id="npn" inputmode="numeric" maxlength="5" autocomplete="off" required><button class="main wide">Add user</button></form>
         <div class="card">${list.map((u, i) => `<div class="person"><span><span class="nm">${esc(u.name)}</span><div class="muted">${esc(u.username)} · ${esc(u.role)}${u.active ? '' : ' · disabled'}</div></span>
         <span class="marks"><button class="small" data-p="${i}">Reset PIN</button>${u.username === me() ? '' : `<button class="small" data-a="${i}">${u.active ? 'Disable' : 'Enable'}</button>`}</span></div>`).join('')}</div>`;
       const done = l => { C.set('users', { d: l, at: Date.now() }); render(l); };
       on('#nr', el => {
         const n = el.value === 'admin' ? 6 : 5;
-        $('#npl').textContent = `PIN (${n} digits, different for each person)`; $('#npn').maxLength = n; $('#npn').value = $('#npn').value.slice(0, n);
+        $('#npl').textContent = `PIN (${n} digits)`; $('#npn').maxLength = n; $('#npn').value = $('#npn').value.slice(0, n);
       }, 'change');
       on('#uf', async (el, e) => { e.preventDefault(); done(await api('addUser', { username: $('#nu').value, name: $('#nn').value, role: $('#nr').value, pin: $('#npn').value })); toast('User added'); }, 'submit');
       on('[data-p]', async el => { const u = list[el.dataset.p], pin = prompt(`New ${u.role === 'admin' ? 6 : 5} digit PIN for ${u.username}`); if (pin === null) return; const r = await api('resetPin', { username: u.username, pin }); if (r.token) setToken(r.token); done(r.users); toast('PIN reset'); });

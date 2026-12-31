@@ -207,12 +207,13 @@ function stFound(m) {
 /* ---------- PIN screens ---------- */
 function stPin(title, next) {
   stFrame('pin');
-  view.innerHTML = `<div class="st"><h2>${title}</h2><form class="card" id="pf2"><label for="pin">Admin or management PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" required><button class="main wide">Continue</button></form><button class="wide" id="home">Back</button></div>`;
+  view.innerHTML = `<div class="st"><h2>${title}</h2><form class="card" id="pf2"><p class="muted">Admin or management login</p><label for="un">Username</label><input id="un" maxlength="20" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off" value="${esc(store2('bb_st_user'))}" required><label for="pin">PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" required><button class="main wide">Continue</button></form><button class="wide" id="home">Back</button></div>`;
   on('#home', stHome);
   on('#pf2', async (el, e) => {
-    e.preventDefault(); const pin = $('#pin').value; $('#pin').value = '';
-    setBusy(1); try { await stApi('checkPin', { pin }); } finally { setBusy(-1); }
-    next(pin);
+    e.preventDefault(); const who = { username: $('#un').value.trim(), pin: $('#pin').value }; $('#pin').value = '';
+    setBusy(1); try { await stApi('checkPin', who); } finally { setBusy(-1); }
+    store2('bb_st_user', who.username);              // filled in next time; the PIN is never kept
+    next(who);
   }, 'submit');
 }
 function stSettings() {
@@ -229,13 +230,13 @@ function stSettings() {
 function stSetup(msg) {
   ST.screen = 'setup'; $('#top').hidden = $('#nav').hidden = true; $('#sheet').hidden = true;
   view.innerHTML = `<div class="login"><img src="icons/logo.svg" alt="BB Attendance logo" width="96" height="96"><h2>Set up this scan phone</h2>${msg ? `<p>${esc(msg)}</p>` : ''}
-    <form class="card" id="sf"><label for="pn">Phone name</label><input id="pn" maxlength="30" value="Office phone" required><label for="pin">Admin or management PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" required>
+    <form class="card" id="sf"><label for="pn">Phone name</label><input id="pn" maxlength="30" value="Office phone" required><p class="muted">Admin or management login</p><label for="un">Username</label><input id="un" maxlength="20" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off" value="${esc(store2('bb_st_user'))}" required><label for="pin">PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" required>
     <button class="main wide">Set up</button></form><p class="muted">Needed once. After this, staff only scan their face.<br>Version ${APP_VERSION}</p></div>`;
   on('#sf', async (el, e) => {
-    e.preventDefault(); const pin = $('#pin').value, name = $('#pn').value; $('#pin').value = '';
+    e.preventDefault(); const username = $('#un').value.trim(), pin = $('#pin').value, name = $('#pn').value; $('#pin').value = '';
     setBusy(1);
     try {
-      const r = await stApi('login', { pin, device: store2('bb_device') }, ''); store2('bb_device', r.device);
+      const r = await stApi('login', { username, pin, device: store2('bb_device') }, ''); store2('bb_device', r.device); store2('bb_st_user', username);
       const s = await stApi('makeStation', { name }, r.token);
       ST.token = s.token; store2('bb_station', s.token);
       stUse(await stApi('stationBoot'));
@@ -245,7 +246,7 @@ function stSetup(msg) {
 }
 
 /* ---------- add a person or a face ---------- */
-function stAdd(pin) {
+function stAdd(who) {
   stFrame('add');
   const people = ST.data.people, none = people.filter(p => !p.faces.length), have = people.filter(p => p.faces.length);
   view.innerHTML = `<div class="st"><h2>Add person</h2><form class="card" id="nf"><label for="who2">Person</label><select id="who2">
@@ -261,10 +262,10 @@ function stAdd(pin) {
     const isNew = $('#who2').value === '*new', name = (isNew ? $('#nm2').value : $('#who2').value).trim().toUpperCase().replace(/\s+/g, ' ');
     if (!name) throw new Error('Enter the name');
     if (isNew && people.some(p => p.name === name)) throw new Error(`${name} is already on the register. Choose the name from the list.`);
-    return stTake(pin, name, isNew ? readDate('jd') : '');
+    return stTake(who, name, isNew ? readDate('jd') : '');
   }, 'submit');
 }
-async function stTake(pin, name, joined) {
+async function stTake(who, name, joined) {
   stFrame('take');
   view.innerHTML = `<div class="st"><p><b>${esc(name)}</b></p>${camBox('Starting…')}<button class="wide" id="cancel">Cancel</button></div>`;
   on('#cancel', () => { camStop(); stHome(); });
@@ -291,15 +292,15 @@ async function stTake(pin, name, joined) {
   } catch (e) { if (run && run !== ST.run) return; camStop(); stHome(); return toast(e.message, true); }
   const twin = faceMatch(got[0], name);
   if (twin && twin.dist < 0.42 && !confirm(`This face looks like ${twin.name}. Save it for ${name} anyway?`)) return stHome();
-  stSaveFace(pin, name, joined, got);
+  stSaveFace(who, name, joined, got);
 }
 /** Needs internet. The pictures are kept on screen until saving works, so they need not be taken again. */
-function stSaveFace(pin, name, joined, samples) {
+function stSaveFace(who, name, joined, samples) {
   stFrame('save');
   view.innerHTML = `<div class="st"><h2 class="msg">${esc(name)}</h2><p id="sv">Saving…</p><button class="main wide" id="retry" hidden>Try again</button><button class="wide" id="home" hidden>Back</button></div>`;
   const send = async () => {
     $('#retry').hidden = $('#home').hidden = true; $('#sv').textContent = 'Saving…';
-    try { stUse(await stApi('enroll', { pin, name, joined, samples })); stHome(); toast(`${name} added`); }
+    try { stUse(await stApi('enroll', { ...who, name, joined, samples })); stHome(); toast(`${name} added`); }
     catch (e) { if (!$('#sv')) return; $('#sv').textContent = e.message; $('#retry').hidden = $('#home').hidden = false; }
   };
   on('#retry', send); on('#home', stHome); send();
@@ -315,6 +316,7 @@ function startStation() {
   const s = stJson('bb_st_data'); if (s) { ST.data = s.d; ST.offset = s.offset || 0; }
   ST.q = stJson('bb_st_q') || [];
   window.onBack = () => {
+    if (calClose()) return true;
     if (!$('#sheet').hidden) { $('#sheet').hidden = true; return true; }
     if (ST.screen === 'home' || ST.screen === 'setup') return false;
     if (ST.screen === 'found') { $('#home').click(); return true; }
