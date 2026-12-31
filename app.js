@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '2.0.0';
 const $ = s => document.querySelector(s);
 const view = $('#view');
 const store = {
@@ -60,6 +60,10 @@ async function api(action, data = {}, quiet = false) {
 }
 const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
 
+/* The Android app is only the scan phone (station.js). In a browser window.AndroidApp does not exist. */
+const phone = () => window.AndroidApp || null;
+function setToken(t) { S.token = t || ''; store.set('bb_token', S.token); }
+
 function dateInput(id, value) { return `<input id="${id}" class="date" inputmode="numeric" maxlength="10" placeholder="DD-MM-YYYY" value="${dmy(value)}" autocomplete="off">`; }
 document.addEventListener('input', e => {
   if (!e.target.classList.contains('date') || (e.inputType || '').startsWith('delete')) return;
@@ -89,9 +93,8 @@ function setCell(d, n, code, quiet) {
   if (day && (n in day.cells || code)) day.cells[n] = code;
   if (!quiet) keepCache();
 }
-/** What to ask the server for: admins get whole months, users their 7-day window. */
+/** What to ask the server for: whole months. */
 function spans(from, to) {
-  if (!isAdmin()) return [[S.boot.weekStart, S.boot.today]];
   const out = [];
   for (let k = from.slice(0, 7); k <= to.slice(0, 7); k = nextMonth(k)) out.push([k + '-01', lastDay(k)]);
   return out;
@@ -117,6 +120,12 @@ function build(from, to) {
   const staff = [...names].sort().map(name => ({ name, cells: days.map(day => { const c = DB.days.get(day.date).cells; return name in c ? c[name] : null; }) }));
   return { days, staff };
 }
+/** When a first load fails: a button instead of an endless "Loading". */
+function retryCard(box, screen) {
+  if (!box || !S.boot || S.screen !== screen) return;
+  box.innerHTML = '<div class="card">Could not load this.<button class="main wide" id="reload1">Try again</button></div>';
+  on('#reload1', () => go(S.tab));
+}
 /** Shows saved data at once (if any), then refreshes in the background. */
 async function loadRange(from, to, box, render) {
   const screen = S.screen, sp = spans(from, to);
@@ -132,7 +141,7 @@ async function loadRange(from, to, box, render) {
     return;
   }
   box.innerHTML = LOADING;
-  await Promise.all(sp.map(([f, t]) => fetchSpan(f, t)));
+  try { await Promise.all(sp.map(([f, t]) => fetchSpan(f, t))); } catch (e) { retryCard(box, screen); throw e; }
   if (!covered(from, to)) throw new Error('These dates could not be loaded');
   show();
 }
@@ -162,7 +171,8 @@ async function cached(action, box, render) {
     return;
   }
   if (box) box.innerHTML = LOADING;
-  const d = await get();
+  let d;
+  try { d = await get(); } catch (e) { retryCard(box, screen); throw e; }
   if (S.screen === screen) render(d);
 }
 /** After staff, month or holiday changes, saved copies are out of date. */
@@ -267,10 +277,10 @@ function syncList() {
   on('[data-retry]', el => { const o = find(el.dataset.retry); if (o) { o.state = 'wait'; o.msg = ''; syncSoon(50); } after(); });
   on('[data-drop]', el => { const o = find(el.dataset.drop); if (o) Q.ops.splice(Q.ops.indexOf(o), 1); after(); });
 }
-$('#sync').addEventListener('click', () => syncList());
+$('#sync').addEventListener('click', () => S.boot ? syncList() : stList());
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') e.target.hidden = true; });
-window.addEventListener('online', () => { badge(); sync(); });
-window.addEventListener('offline', badge);
+window.addEventListener('online', () => { if (S.boot) { badge(); sync(); } });
+window.addEventListener('offline', () => { if (S.boot) badge(); });
 document.addEventListener('visibilitychange', () => {
   if (!S.boot) return;
   sync();                                           // send what is waiting before the phone sleeps
@@ -284,8 +294,8 @@ function logout(expired) {
   if (!expired && unsynced() && !confirm(`${unsynced()} changes are not saved in the sheet yet. Log out and lose them?`)) return;
   if (!expired && S.boot) { store.set('bb_queue_' + me(), ''); store.set('bb_cache_' + me(), ''); }
   const kept = expired && unsynced();
-  S.token = ''; S.boot = null; S.redraw = null; Q.ops = []; Q.done = []; clearTimeout(Q.timer); Q.timer = 0;
-  dbReset(); C.clear(); store.set('bb_token', ''); store.set('bb_boot', '');
+  setToken(''); S.boot = null; S.redraw = null; Q.ops = []; Q.done = []; clearTimeout(Q.timer); Q.timer = 0;
+  dbReset(); C.clear(); store.set('bb_boot', '');
   showLogin();
   if (expired) toast(kept ? 'Please log in again. Your unsaved changes are kept and will be sent after you log in.' : 'Please log in again.', true);
 }
@@ -299,7 +309,7 @@ function showLogin() {
     e.preventDefault();
     try {
       const r = await api('login', { pin: $('#pin').value, device: store.get('bb_device') });
-      S.token = r.token; store.set('bb_token', r.token); store.set('bb_device', r.device); start(r.boot);
+      setToken(r.token); store.set('bb_device', r.device); start(r.boot);
     } catch (err) {
       if ($('#pin')) $('#pin').value = '';
       if (/username/i.test(err.message)) throw new Error('The server is still the old version. Update Code.gs and deploy a new version.');
@@ -314,15 +324,16 @@ const ICONS = {
   staff: '<path d="M15 19v-1a4 4 0 00-4-4H7a4 4 0 00-4 4v1M9 10a3.5 3.5 0 100-7 3.5 3.5 0 000 7M19 8v6M16 11h6"/>',
   month: '<path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4M12 13v4M10 15h4"/>',
   reports: '<path d="M4 20h16M7 17v-6M12 17V5M17 17v-9"/>',
+  scans: '<path d="M4 8V5a1 1 0 011-1h3M16 4h3a1 1 0 011 1v3M20 16v3a1 1 0 01-1 1h-3M8 20H5a1 1 0 01-1-1v-3M9 10v1M15 10v1M9 15c1.8 1.5 4.200 1.500 6 0"/>',
   more: '<path d="M5 12h.01M12 12h.01M19 12h.01"/>'
 };
 function tabs() {
   return isAdmin() ? [['mark', 'Mark'], ['register', 'Register'], ['staff', 'Staff'], ['reports', 'Reports'], ['more', 'More']]
-    : [['mark', 'Mark'], ['staff', 'Add staff'], ['month', 'New month'], ['more', 'Account']];
+    : [['mark', 'Mark'], ['register', 'Register'], ['reports', 'Reports'], ['scans', 'Scans'], ['more', 'Account']];
 }
 function useBoot(boot) {
   S.boot = boot;
-  if (boot.token) { S.token = boot.token; store.set('bb_token', boot.token); }   // the server renews the session
+  if (boot.token) setToken(boot.token);   // the server renews the session
   const { token, ...keep } = boot;
   S.boot = keep; jset('bb_boot', keep);
   $('#who').textContent = `${boot.user.name} · ${boot.user.role}`;
@@ -348,7 +359,7 @@ async function refreshBoot() {
     if (!S.boot) return;
     useBoot(b);
     if (b.user.role !== old.user.role || b.today !== old.today) {
-      if (S.date === old.today || (!isAdmin() && S.date < b.weekStart)) S.date = b.today;
+      if (S.date === old.today) S.date = b.today;
       go(S.tab);
     } else if (JSON.stringify(b.months) !== JSON.stringify(old.months) && ['register', 'month'].includes(S.tab)) go(S.tab);
     if (b.version !== APP_VERSION && !refreshBoot.warned) { refreshBoot.warned = true; if (b.version < APP_VERSION) toast('The server script is older than the app. Deploy the new Code.gs.', true); }
@@ -374,23 +385,22 @@ async function pageMark() {
   view.innerHTML = `<div class="seg"><button data-m="day" class="${S.mode === 'day' ? 'on' : ''}">Day</button><button data-m="week" class="${S.mode === 'week' ? 'on' : ''}">Week</button></div><div id="body"></div>`;
   on('.seg button', el => { S.mode = el.dataset.m; return nav(pageMark)(); });
   if (S.mode === 'day') return markDay();
-  const end = isAdmin() ? S.date : S.boot.today;
-  return grid($('#body'), addDays(end, -6), end, isAdmin());
+  return grid($('#body'), addDays(S.date, -6), S.date, true);
 }
 
 async function markDay() {
-  const b = S.boot, d = S.date, box = $('#body');
+  const d = S.date, box = $('#body');
   const render = () => {
     const data = build(d, d), day = data.days[0];
     const marks = data.staff.map(p => shown(d, p.name, p.cells[0]));
     const t = totals(marks);
     const codes = isAdmin() ? ['O', 'X', 'H', 'S', 'PH'] : ['O', 'X', 'H'];
     box.innerHTML = `<div class="card">
-      <div class="row between"><button id="prev" aria-label="Previous day" ${!isAdmin() && d <= b.weekStart ? 'disabled' : ''}>‹</button>
+      <div class="row between"><button id="prev" aria-label="Previous day">‹</button>
       <div style="text-align:center"><strong>${dow(d)} ${dmy(d)}</strong>${day.holiday ? `<div class="muted">${esc(day.holiday)}</div>` : ''}</div>
-      <button id="next" aria-label="Next day" ${!isAdmin() && d >= b.today ? 'disabled' : ''}>›</button></div>
-      ${isAdmin() ? `<div class="row" style="margin-top:10px;flex-wrap:nowrap">${dateInput('jump', d)}<button id="gobtn">Go</button></div>` : ''}</div>
-      ${!day.created ? `<div class="card">This month has not been created yet.<button class="main wide" id="mk">Create ${monthName(d.slice(0, 7))}</button></div>` :
+      <button id="next" aria-label="Next day">›</button></div>
+      <div class="row" style="margin-top:10px;flex-wrap:nowrap">${dateInput('jump', d)}<button id="gobtn">Go</button></div></div>
+      ${!day.created ? `<div class="card">This month has not been created yet.${isAdmin() ? `<button class="main wide" id="mk">Create ${monthName(d.slice(0, 7))}</button>` : ' Ask the admin to create it.'}</div>` :
         !data.staff.length ? '<div class="card">No staff on the register for this date.</div>' : `
       <button class="wide" id="all" style="margin:0 0 10px">Mark all blank as present</button>
       <div class="card">${data.staff.map((p, i) => `<div class="person"><span class="nm">${esc(p.name)}</span><span class="marks">${
@@ -443,12 +453,14 @@ async function grid(box, from, to, canMove) {
 async function pageRegister() {
   const months = S.boot.months;
   if (!months.length) { view.innerHTML = '<div class="card">No month tabs found.</div>'; return; }
-  if (!months.some(m => m.key === S.month)) S.month = months[months.length - 1].key;
-  view.innerHTML = `<h2>Month register</h2><div class="row" style="flex-wrap:nowrap;margin-bottom:8px"><select id="ms" aria-label="Month">${monthOptions(S.month)}</select><button id="newm">New month</button></div><div id="body"></div>`;
+  if (!months.some(m => m.key === S.month)) S.month = thisMonth(months);
+  view.innerHTML = `<h2>Month register</h2><div class="row" style="flex-wrap:nowrap;margin-bottom:8px"><select id="ms" aria-label="Month">${monthOptions(S.month)}</select>${isAdmin() ? '<button id="newm">New month</button>' : ''}</div><div id="body"></div>`;
   on('#ms', el => { S.month = el.value; return nav(pageRegister)(); }, 'change');
   on('#newm', () => go('month'));
   await grid($('#body'), S.month + '-01', lastDay(S.month), false);
 }
+/** The current month, or the latest one before it (next month's tab may already exist). */
+const thisMonth = list => { const past = list.filter(m => m.key <= S.boot.today.slice(0, 7)); return (past.length ? past[past.length - 1] : list[0]).key; };
 const monthOptions = sel => S.boot.months.map(m => `<option value="${m.key}" ${m.key === sel ? 'selected' : ''}>${monthName(m.key)}</option>`).join('');
 
 /* ---------- months ---------- */
@@ -461,7 +473,7 @@ async function pageMonth() {
   const have = new Set(S.boot.months.map(m => m.key));
   const cur = S.boot.today.slice(0, 7), choices = [];
   let k = cur;
-  for (let i = 0; i < (isAdmin() ? 13 : 2); i++) { if (!have.has(k)) choices.push(k); k = nextMonth(k); }
+  for (let i = 0; i < 13; i++) { if (!have.has(k)) choices.push(k); k = nextMonth(k); }
   view.innerHTML = `<h2>Create a new month</h2><div class="card">${choices.length ? `<label for="nk">Month</label><select id="nk">${choices.map(c => `<option value="${c}">${monthName(c)}</option>`).join('')}</select>
     <button class="main wide" id="make">Create month</button><p class="muted">Dates, weekdays, Sundays, holidays, current staff and totals are filled in.</p>` : 'This month and the next are already created.'}</div>
     <h3>Months in the sheet</h3><div class="card">${S.boot.months.slice().reverse().map(m => `<div class="person"><span class="nm">${monthName(m.key)}</span><span class="muted">${esc(m.tab)}</span></div>`).join('')}</div>`;
@@ -489,6 +501,11 @@ async function pageStaff() {
       if (!iso(v)) throw new Error('Enter the date as DD-MM-YYYY');
       done(await api('removeStaff', { name: p.name, lastDate: iso(v) }), `${p.name} removed after ${v}`);
     });
+    on('[data-fx]', async el => {
+      const p = list[el.dataset.fx];
+      if (!confirm(`Delete the saved face of ${p.name}? It can be added again on the scan phone.`)) return;
+      done(await api('deleteFace', { name: p.name }), `Face of ${p.name} deleted`);
+    });
     on('[data-re]', async el => {
       const p = list[el.dataset.re], v = prompt(`Rejoining date of ${p.name} (DD-MM-YYYY)`, dmy(S.boot.today));
       if (v === null) return;
@@ -500,8 +517,8 @@ async function pageStaff() {
 }
 function staffTables(list) {
   const today = S.boot.today;
-  const line = (p, i) => `<div class="person"><span><span class="nm">${esc(p.name)}</span><div class="muted">Joined ${dmy(p.joined) || '–'}${p.left ? ' · Last day ' + dmy(p.left) : ''}</div></span>
-    ${p.left ? `<button class="small" data-re="${i}">Rejoin</button>` : `<button class="small warn" data-rm="${i}">Remove</button>`}</div>`;
+  const line = (p, i) => `<div class="person"><span><span class="nm">${esc(p.name)}</span><div class="muted">Joined ${dmy(p.joined) || '–'}${p.left ? ' · Last day ' + dmy(p.left) : ''} · ${p.face ? 'Face added' : '<b>No face yet</b>'}</div></span>
+    ${p.face ? `<button class="small" data-fx="${i}">Delete face</button>` : ''}${p.left ? `<button class="small" data-re="${i}">Rejoin</button>` : `<button class="small warn" data-rm="${i}">Remove</button>`}</div>`;
   const now = list.map((p, i) => (!p.left || p.left >= today) ? line(p, i) : '').join('');
   const gone = list.map((p, i) => (p.left && p.left < today) ? line(p, i) : '').join('');
   return `<h3>Current staff</h3><div class="card">${now || 'None'}</div><h3>Left</h3><div class="card">${gone || 'None'}</div><p class="muted">Removing keeps all past attendance.</p>`;
@@ -510,16 +527,16 @@ function staffTables(list) {
 /* ---------- reports (admin) ---------- */
 function download(name, rows) {
   const cell = v => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+  const blob = new Blob(['\ufeff' + rows.map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' });
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob(['﻿' + rows.map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' }));
-  a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 async function pageReports() {
   await cached('report', view, data => {
     if (!data.length) { view.innerHTML = '<div class="card">No month tabs found.</div>'; return; }
     const names = [...new Set(data.flatMap(m => m.staff.map(p => p.name)))].sort();
     const R = S.rep = S.rep || { type: 'month', month: '', person: '' };
-    if (!data.some(m => m.key === R.month)) R.month = data[data.length - 1].key;
+    if (!data.some(m => m.key === R.month)) R.month = thisMonth(data);
     if (!names.includes(R.person)) R.person = names[0];
     let table;
     const draw = () => {
@@ -559,22 +576,56 @@ async function pageReports() {
 /* ---------- more / account ---------- */
 async function pageMore() {
   const admin = isAdmin();
-  view.innerHTML = `${admin ? `<h2>Manage</h2><div class="card row"><button data-s="month">New month</button><button data-s="hol">Holidays</button><button data-s="users">Users</button><button data-s="log">Change log</button></div><div id="sub"></div>` : ''}
+  view.innerHTML = `${admin ? `<h2>Manage</h2><div class="card row"><button data-s="month">New month</button><button data-s="hol">Holidays</button><button data-s="users">Users</button><button data-s="log">Change log</button><button data-s="scans">Face scans</button><button data-s="phones">Scan phones</button></div><div id="sub"></div>` : ''}
     <h3>My account</h3>${admin ? `<form class="card" id="pf"><label for="op">Current PIN</label><input id="op" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">
     <label for="np">New PIN (6 digits)</label><input id="np" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password"><button class="wide">Change PIN</button></form>` : '<div class="card">To change your PIN, ask the admin.</div>'}
     <button class="wide" id="slist">Sync list</button>
     ${installButton()}<button class="wide warn" id="out">Log out</button><p class="muted">Version ${APP_VERSION} · server ${esc(S.boot.version)}</p>`;
-  on('[data-s]', el => el.dataset.s === 'month' ? go('month') : nav(SUB[el.dataset.s])());
+  on('[data-s]', el => ['month', 'scans'].includes(el.dataset.s) ? go(el.dataset.s) : nav(SUB[el.dataset.s])());
   on('#pf', async (el, e) => {
     e.preventDefault();
     const r = await api('changePin', { oldPin: $('#op').value, newPin: $('#np').value });
-    S.token = r.token; store.set('bb_token', r.token); el.reset(); toast('PIN changed');
+    setToken(r.token); el.reset(); toast('PIN changed');
   }, 'submit');
   on('#slist', () => syncList());
   on('#out', () => logout(false));
   bindInstall();
 }
+/** Face scans, newest first: when, how close the match was, and what happened. */
+async function pageScans() {
+  view.innerHTML = '<div id="sc"></div>';
+  await cached('scanLog', $('#sc'), rows => {
+    const days = [...new Set(rows.map(r => r.date))].sort().reverse();
+    if (S.scanDay && !days.includes(S.scanDay)) S.scanDay = '';
+    const list = rows.filter(r => !S.scanDay || r.date === S.scanDay);
+    const head = ['Date', 'Time', 'Staff', 'Match', 'Phone', 'Result'];
+    const how = d => d === '' ? '' : d <= 0.35 ? 'Very close' : d <= 0.43 ? 'Close' : 'Weak, please check';
+    $('#sc').innerHTML = `<h2>Face scans</h2><div class="row" style="flex-wrap:nowrap;margin-bottom:8px"><select id="sd" aria-label="Date"><option value="">All dates</option>${days.map(d => `<option value="${d}" ${d === S.scanDay ? 'selected' : ''}>${dmy(d)}</option>`).join('')}</select><button id="scsv">Download</button></div>
+      <p class="muted">Latest 300 scans. A "weak" match may be the wrong person.</p>
+      <div class="scroll"><table><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${list.map(r => `<tr><td>${dmy(r.date)}</td><td>${esc(r.time)}</td><td>${esc(r.name)}</td><td>${how(r.dist)}</td><td>${esc(r.phone)}</td><td>${esc(r.result)}</td></tr>`).join('') || '<tr><td colspan="6">No scans yet.</td></tr>'}</tbody></table></div>`;
+    on('#sd', el => { S.scanDay = el.value; return nav(pageScans)(); }, 'change');
+    on('#scsv', () => download('face-scans.csv', [head, ...list.map(r => [dmy(r.date), r.time, r.name, how(r.dist), r.phone, r.result])]));
+  });
+}
 const SUB = {
+  async phones() {
+    const box = $('#sub');
+    const render = list => {
+      box.innerHTML = `<h3>Scan phones</h3><div class="card">${list.map((p, i) => `<div class="person"><span><span class="nm">${esc(p.name)}</span><div class="muted">Set up ${esc(p.at)} by ${esc(p.by)}${p.active ? '' : ' · stopped'}</div></span>${p.active ? `<button class="small warn" data-stop="${i}">Stop</button>` : ''}</div>`).join('') || 'No scan phone yet. Install the Android app and set it up with your PIN.'}</div>
+        <button class="wide" id="here">Use this device as a scan phone</button><p class="muted">For testing in a browser with a camera. The register is hidden on this device until you stop it under Phone settings.</p>`;
+      on('[data-stop]', async el => {
+        const p = list[el.dataset.stop];
+        if (!confirm(`Stop ${p.name}? Scans still waiting on it are sent only after it is set up again.`)) return;
+        const l = await api('stopStation', { id: p.id }); C.set('stations', { d: l, at: Date.now() }); render(l);
+      });
+      on('#here', async () => {
+        if (unsynced()) throw new Error('Wait until all marks are saved first');
+        const name = prompt('Name for this scan phone', 'Test phone'); if (!name) return;
+        const r = await api('makeStation', { name }); store.set('bb_station', r.token); location.reload();
+      });
+    };
+    await cached('stations', box, render);
+  },
   async hol() {
     const box = $('#sub');
     const render = list => {
@@ -590,12 +641,12 @@ const SUB = {
     const box = $('#sub');
     const render = list => {
       box.innerHTML = `<h3>Users</h3><form class="card" id="uf"><label for="nu">Username</label><input id="nu" autocapitalize="none" autocomplete="off" required><label for="nn">Name</label><input id="nn" maxlength="40" required>
-        <label for="nr">Access</label><select id="nr"><option value="user">User</option><option value="admin">Admin</option></select><label for="npn">PIN (6 digits, different for each person)</label><input id="npn" inputmode="numeric" maxlength="6" autocomplete="off" required><button class="main wide">Add user</button></form>
+        <label for="nr">Access</label><select id="nr"><option value="management">Management (marks and reports)</option><option value="admin">Admin</option></select><label for="npn">PIN (6 digits, different for each person)</label><input id="npn" inputmode="numeric" maxlength="6" autocomplete="off" required><button class="main wide">Add user</button></form>
         <div class="card">${list.map((u, i) => `<div class="person"><span><span class="nm">${esc(u.name)}</span><div class="muted">${esc(u.username)} · ${esc(u.role)}${u.active ? '' : ' · disabled'}</div></span>
         <span class="marks"><button class="small" data-p="${i}">Reset PIN</button>${u.username === me() ? '' : `<button class="small" data-a="${i}">${u.active ? 'Disable' : 'Enable'}</button>`}</span></div>`).join('')}</div>`;
       const done = l => { C.set('users', { d: l, at: Date.now() }); render(l); };
       on('#uf', async (el, e) => { e.preventDefault(); done(await api('addUser', { username: $('#nu').value, name: $('#nn').value, role: $('#nr').value, pin: $('#npn').value })); toast('User added'); }, 'submit');
-      on('[data-p]', async el => { const u = list[el.dataset.p], pin = prompt(`New 6 digit PIN for ${u.username}`); if (pin === null) return; const r = await api('resetPin', { username: u.username, pin }); if (r.token) { S.token = r.token; store.set('bb_token', r.token); } done(r.users); toast('PIN reset'); });
+      on('[data-p]', async el => { const u = list[el.dataset.p], pin = prompt(`New 6 digit PIN for ${u.username}`); if (pin === null) return; const r = await api('resetPin', { username: u.username, pin }); if (r.token) setToken(r.token); done(r.users); toast('PIN reset'); });
       on('[data-a]', async el => { const u = list[el.dataset.a]; done(await api('setActive', { username: u.username, active: !u.active })); });
     };
     await cached('users', box, render);
@@ -607,7 +658,7 @@ const SUB = {
     });
   }
 };
-const PAGES = { mark: pageMark, register: pageRegister, staff: pageStaff, month: pageMonth, reports: pageReports, more: pageMore };
+const PAGES = { mark: pageMark, register: pageRegister, staff: pageStaff, month: pageMonth, reports: pageReports, scans: pageScans, more: pageMore };
 
 /* ---------- install as app ---------- */
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
@@ -624,6 +675,7 @@ window.addEventListener('beforeunload', e => { if (Q.ops.some(o => o.state === '
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 (guard(async () => {
+  if (phone() || store.get('bb_station')) return startStation();
   if (!S.token) return showLogin();
   const saved = jget('bb_boot');
   if (saved && saved.user) { start(saved); refreshBoot(); return; }   // open at once from the saved copy

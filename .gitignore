@@ -3,3 +3,5 @@ appsscript.json
 SETUP.md
 *.csv
 *.xlsx
+*.p12
+signing*

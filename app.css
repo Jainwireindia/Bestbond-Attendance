@@ -61,3 +61,15 @@ nav button.on{color:var(--navy);font-weight:700;box-shadow:inset 0 3px 0 var(--o
 #busy span{width:36px;height:36px;border-radius:50%;border:4px solid var(--line);border-top-color:var(--navy);animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media print{header,nav,#sheet,.noprint,#toast{display:none!important}main{padding:0;max-width:none}.scroll{max-height:none;overflow:visible;border:0}th,td{border:1px solid #999;font-size:11px;padding:3px}@page{size:landscape;margin:10mm}}
+
+.st{max-width:480px;margin:0 auto;text-align:center}.st .card{text-align:left}.st>.wide{margin-top:8px}
+.clock{font-size:40px;font-weight:700;color:var(--navy);margin-top:4px}
+.scan{width:210px;height:210px;border-radius:50%;border:0;background:var(--navy);color:#fff;font-size:20px;font-weight:700;margin:12px auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px}
+.scan:disabled{opacity:.4}.scan svg{width:76px;height:76px;fill:none;stroke:#fff;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.cam{position:relative;width:min(100%,340px);aspect-ratio:3/4;margin:0 auto;border-radius:20px;overflow:hidden;background:#111}
+.cam video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.cam i{position:absolute;inset:12% 16%;border:3px solid rgba(255,255,255,.85);border-radius:50%}
+.msg{min-height:1.4em;margin:14px 0 6px}.big{font-size:20px}
+.tick{width:110px;height:110px;margin:20px auto 0;border-radius:50%;background:#1B9C5A;color:#fff;font-size:64px;line-height:110px}
+.tag{padding:3px 10px;border-radius:12px;font-size:13px;font-weight:600}
+[hidden]{display:none!important}
