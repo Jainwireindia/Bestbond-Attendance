@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.0.1';
 const $ = s => document.querySelector(s);
 const view = $('#view');
 const store = {
@@ -302,7 +302,7 @@ function logout(expired) {
 function showLogin() {
   $('#top').hidden = $('#nav').hidden = true; $('#sheet').hidden = true;
   view.innerHTML = `<div class="login"><img src="icons/logo.svg" alt="BB Attendance logo" width="96" height="96"><h2>BB Attendance</h2>
-  <form class="card" id="lf"><label for="pin">Enter your PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="current-password" required>
+  <form class="card" id="lf"><label for="pin">Enter your PIN</label><input id="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]{5,6}" maxlength="6" autocomplete="current-password" required>
   <button class="main wide">Log in</button></form>${installButton()}<p class="muted">Version ${APP_VERSION}</p></div>`;
   bindInstall();
   on('#lf', async (el, e) => {
@@ -641,12 +641,16 @@ const SUB = {
     const box = $('#sub');
     const render = list => {
       box.innerHTML = `<h3>Users</h3><form class="card" id="uf"><label for="nu">Username</label><input id="nu" autocapitalize="none" autocomplete="off" required><label for="nn">Name</label><input id="nn" maxlength="40" required>
-        <label for="nr">Access</label><select id="nr"><option value="management">Management (marks and reports)</option><option value="admin">Admin</option></select><label for="npn">PIN (6 digits, different for each person)</label><input id="npn" inputmode="numeric" maxlength="6" autocomplete="off" required><button class="main wide">Add user</button></form>
+        <label for="nr">Access</label><select id="nr"><option value="management">Management (marks and reports)</option><option value="admin">Admin</option></select><label for="npn" id="npl">PIN (5 digits, different for each person)</label><input id="npn" inputmode="numeric" maxlength="5" autocomplete="off" required><button class="main wide">Add user</button></form>
         <div class="card">${list.map((u, i) => `<div class="person"><span><span class="nm">${esc(u.name)}</span><div class="muted">${esc(u.username)} · ${esc(u.role)}${u.active ? '' : ' · disabled'}</div></span>
         <span class="marks"><button class="small" data-p="${i}">Reset PIN</button>${u.username === me() ? '' : `<button class="small" data-a="${i}">${u.active ? 'Disable' : 'Enable'}</button>`}</span></div>`).join('')}</div>`;
       const done = l => { C.set('users', { d: l, at: Date.now() }); render(l); };
+      on('#nr', el => {
+        const n = el.value === 'admin' ? 6 : 5;
+        $('#npl').textContent = `PIN (${n} digits, different for each person)`; $('#npn').maxLength = n; $('#npn').value = $('#npn').value.slice(0, n);
+      }, 'change');
       on('#uf', async (el, e) => { e.preventDefault(); done(await api('addUser', { username: $('#nu').value, name: $('#nn').value, role: $('#nr').value, pin: $('#npn').value })); toast('User added'); }, 'submit');
-      on('[data-p]', async el => { const u = list[el.dataset.p], pin = prompt(`New 6 digit PIN for ${u.username}`); if (pin === null) return; const r = await api('resetPin', { username: u.username, pin }); if (r.token) setToken(r.token); done(r.users); toast('PIN reset'); });
+      on('[data-p]', async el => { const u = list[el.dataset.p], pin = prompt(`New ${u.role === 'admin' ? 6 : 5} digit PIN for ${u.username}`); if (pin === null) return; const r = await api('resetPin', { username: u.username, pin }); if (r.token) setToken(r.token); done(r.users); toast('PIN reset'); });
       on('[data-a]', async el => { const u = list[el.dataset.a]; done(await api('setActive', { username: u.username, active: !u.active })); });
     };
     await cached('users', box, render);
