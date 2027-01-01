@@ -1,5 +1,6 @@
 'use strict';
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
+const MIN_SERVER = '2.1.0';      // oldest Code.gs that works with this page
 const $ = s => document.querySelector(s);
 const view = $('#view');
 const store = {
@@ -8,7 +9,7 @@ const store = {
 };
 const jget = k => { try { return JSON.parse(store.get(k) || 'null'); } catch (e) { return null; } };
 const jset = (k, v) => store.set(k, v == null ? '' : JSON.stringify(v));
-const S = { token: store.get('bb_token'), boot: null, tab: 'mark', mode: 'day', date: '', month: '', install: null, screen: 0, redraw: null, rep: null };
+const S = { token: store.get('bb_token'), boot: null, tab: 'register', mode: { register: 'day', mark: 'day' }, date: '', install: null, screen: 0, redraw: null, rep: null };
 const FRESH = 20000;            // data younger than this is not asked for again
 const LOADING = '<div class="card muted">Loading…</div>';
 
@@ -417,8 +418,8 @@ const ICONS = {
   more: '<path d="M5 12h.01M12 12h.01M19 12h.01"/>'
 };
 function tabs() {
-  return isAdmin() ? [['mark', 'Mark'], ['register', 'Register'], ['staff', 'Staff'], ['reports', 'Reports'], ['more', 'More']]
-    : [['mark', 'Mark'], ['register', 'Register'], ['reports', 'Reports'], ['scans', 'Scans'], ['more', 'Account']];
+  return isAdmin() ? [['register', 'Register'], ['reports', 'Reports'], ['mark', 'Mark'], ['staff', 'Staff'], ['more', 'More']]
+    : [['register', 'Register'], ['reports', 'Reports'], ['mark', 'Mark'], ['scans', 'Scans'], ['more', 'Account']];
 }
 function useBoot(boot) {
   S.boot = boot;
@@ -429,13 +430,13 @@ function useBoot(boot) {
 }
 function start(boot) {
   useBoot(boot);
-  S.tab = 'mark'; S.mode = 'day'; S.date = boot.today; S.month = ''; S.rep = null;
+  S.tab = 'register'; S.date = boot.today; S.rep = null;
   dbReset(); C.clear();
   (jget('bb_cache_' + me()) || []).forEach(([d, x]) => DB.days.set(d, x));
   qLoad();
   $('#top').hidden = $('#nav').hidden = false;
   badge();
-  go('mark');
+  go('register');
   sync();
 }
 /** Quietly checks the server: new day, new months, fresh session. */
@@ -450,13 +451,13 @@ async function refreshBoot() {
     if (b.user.role !== old.user.role || b.today !== old.today) {
       if (S.date === old.today) S.date = b.today;
       go(S.tab);
-    } else if (JSON.stringify(b.months) !== JSON.stringify(old.months) && ['register', 'month'].includes(S.tab)) go(S.tab);
-    if (b.version !== APP_VERSION && !refreshBoot.warned) { refreshBoot.warned = true; if (b.version < APP_VERSION) toast('The server script is older than the app. Deploy the new Code.gs.', true); }
+    } else if (JSON.stringify(b.months) !== JSON.stringify(old.months) && ['register', 'mark', 'month'].includes(S.tab)) go(S.tab);
+    if (b.version !== APP_VERSION && !refreshBoot.warned) { refreshBoot.warned = true; if (b.version < MIN_SERVER) toast('The server script is older than the app. Deploy the new Code.gs.', true); }
   } catch (e) { /* offline: keep working from the saved copy */ }
   finally { refreshBoot.busy = false; }
 }
 const go = guard(async tab => {
-  S.tab = tab; S.screen++; S.redraw = null; view.innerHTML = '';
+  S.tab = tab; document.body.dataset.tab = tab; S.screen++; S.redraw = null; view.innerHTML = '';
   $('#nav').innerHTML = tabs().map(([id, name]) => `<button data-t="${id}" class="${id === tab ? 'on' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[id]}</svg>${name}</button>`).join('');
   on('#nav button', el => { S.from = ''; go(el.dataset.t); });
   window.scrollTo(0, 0);
@@ -470,40 +471,61 @@ const locked = saved => !isAdmin() && (saved === 'S' || saved === 'PH');
 const cycle = c => { const list = isAdmin() ? ['', 'O', 'X', 'H', 'S', 'PH'] : ['', 'O', 'X', 'H']; return list[(list.indexOf(c) + 1) % list.length]; };
 const HINT = '<p class="muted">Changes save by themselves. The button at the top shows when everything is saved.</p>';
 
-async function pageMark() {
-  view.innerHTML = `<div class="seg"><button data-m="day" class="${S.mode === 'day' ? 'on' : ''}">Day</button><button data-m="week" class="${S.mode === 'week' ? 'on' : ''}">Week</button></div><div id="body"></div>`;
-  on('.seg button', el => { S.mode = el.dataset.m; return nav(pageMark)(); });
-  if (S.mode === 'day') return markDay();
-  const sun = addDays(S.date, -new Date(S.date + 'T00:00:00Z').getUTCDay());   // calendar week, Sunday to Saturday
-  return grid($('#body'), sun, addDays(sun, 6), true);
+/** Register (to look at) and Mark (to correct) show the same Day, Week and Month views. */
+const pageRegister = () => attendance(false), pageMark = () => attendance(true);
+async function attendance(edit) {
+  const tab = edit ? 'mark' : 'register', mode = S.mode[tab];
+  view.innerHTML = `<div class="topbar"><div class="seg">${[['day', 'Day'], ['week', 'Week'], ['month', 'Month']].map(([m, n]) => `<button data-m="${m}" class="${m === mode ? 'on' : ''}">${n}</button>`).join('')}</div><div id="bar"></div><div id="info"></div></div><div id="body"></div>`;
+  const again = nav(() => attendance(edit));
+  on('.seg button', el => { S.mode[tab] = el.dataset.m; return again(); });
+  if (mode === 'day') return markDay(edit);
+  if (mode === 'week') {
+    const sun = addDays(S.date, -new Date(S.date + 'T00:00:00Z').getUTCDay());   // calendar week, Sunday to Saturday
+    const step = n => () => { S.date = addDays(S.date, n); return again(); };
+    $('#bar').innerHTML = `<div class="row between"><button id="wprev">‹ Earlier</button><b>${dmy(sun)} to ${dmy(addDays(sun, 6))}</b><button id="wnext">Later ›</button></div>`;
+    on('#wprev', step(-7)); on('#wnext', step(7));
+    return grid($('#body'), sun, addDays(sun, 6), edit);
+  }
+  const months = S.boot.months;
+  if (!months.length) { $('#body').innerHTML = '<div class="card">No month tabs found.</div>'; return; }
+  let key = S.date.slice(0, 7);
+  const open = k => { S.date = k === S.boot.today.slice(0, 7) ? S.boot.today : k + '-01'; };
+  if (!months.some(m => m.key === key)) { key = thisMonth(months); open(key); }
+  const arrow = (k, sign, label) => `<button data-mv="${k}" aria-label="${label}" ${months.some(m => m.key === k) ? '' : 'disabled'}>${sign}</button>`;
+  $('#bar').innerHTML = `<div class="row" style="flex-wrap:nowrap">${arrow(prevMonth(key), '‹', 'Previous month')}<select id="ms" aria-label="Month">${monthOptions(key)}</select>${arrow(nextMonth(key), '›', 'Next month')}${edit && isAdmin() ? '<button id="newm">New month</button>' : ''}</div>`;
+  on('#ms', el => { open(el.value); return again(); }, 'change'); on('[data-mv]', el => { open(el.dataset.mv); return again(); }); on('#newm', () => go('month'));
+  return grid($('#body'), key + '-01', lastDay(key), edit);
 }
+const WORD = { O: 'Present', X: 'Leave', H: 'Half day', S: 'Sunday', PH: 'Holiday' };
+const LOOK = '<p class="muted">This page is only for viewing. To correct something, use Mark.</p>';
 
-async function markDay() {
+async function markDay(edit) {
   const d = S.date, box = $('#body');
   const render = () => {
     const data = build(d, d), day = data.days[0];
     const marks = data.staff.map(p => shown(d, p.name, p.cells[0]));
     const t = totals(marks);
     const codes = isAdmin() ? ['O', 'X', 'H', 'S', 'PH'] : ['O', 'X', 'H'];
-    box.innerHTML = `<div class="card">
-      <div class="row between"><button id="prev" aria-label="Previous day">‹</button>
+    $('#bar').innerHTML = `<div class="daybar"><div class="row between"><button id="prev" aria-label="Previous day">‹</button>
       <div style="text-align:center"><strong>${dow(d)} ${dmy(d)}</strong>${day.holiday ? `<div class="muted">${esc(day.holiday)}</div>` : ''}</div>
       <button id="next" aria-label="Next day">›</button></div>
-      <div class="row" style="margin-top:10px;flex-wrap:nowrap">${dateInput('jump', d)}<button id="gobtn">Go</button></div></div>
+      <div class="row" style="flex-wrap:nowrap">${dateInput('jump', d)}<button id="gobtn">Go</button></div></div>`;
+    $('#info').innerHTML = day.created && data.staff.length ? `<div class="tiles">${tile(t.present, 'Present', 'cO')}${tile(t.leave, 'Leave', 'cX')}${tile(t.blank, 'Not marked')}</div>` : '';
+    box.innerHTML = `
       ${!day.created ? `<div class="card">This month has not been created yet.${isAdmin() ? `<button class="main wide" id="mk">Create ${monthName(d.slice(0, 7))}</button>` : ' Ask the admin to create it.'}</div>` :
         !data.staff.length ? '<div class="card">No staff on the register for this date.</div>' : `
-      <button class="wide" id="all" style="margin:0 0 10px">Mark all blank as present</button>
-      <div class="card">${data.staff.map((p, i) => `<div class="person"><span class="nm">${nameLink(p.name)}</span><span class="marks">${
-        locked(p.cells[0]) ? `<button class="c${p.cells[0]}" disabled>${p.cells[0]}</button>` :
+      ${edit ? '<button class="wide" id="all" style="margin:0 0 10px">Mark all blank as present</button>' : ''}
+      <div class="card plist">${data.staff.map((p, i) => `<div class="person"><span class="nm">${nameLink(p.name)}</span><span class="marks">${
+        !edit ? `<span class="tag ${marks[i] ? 'c' + marks[i] : 'blank'}">${esc(WORD[marks[i]] || marks[i] || 'Not marked')}</span>` : locked(p.cells[0]) ? `<button class="c${p.cells[0]}" disabled>${p.cells[0]}</button>` :
         codes.map(c => `<button data-i="${i}" data-c="${c}" aria-pressed="${marks[i] === c}" class="${marks[i] === c ? 'c' + c + qState(d, p.name) : ''}">${c}</button>`).join('')}</span></div>`).join('')}</div>
-      <p class="muted">Present ${t.present} · Leave ${t.leave} · Not marked ${t.blank}<br>${HALF_NOTE}<br>O present · X leave · H half day · S Sunday · PH holiday. Tap a selected mark again to clear it.</p>${HINT}`}`;
-    const move = n => { S.date = n; return nav(markDay)(); };
+      <p class="muted">${HALF_NOTE}${edit ? '<br>O present · X leave · H half day · S Sunday · PH holiday. Tap a selected mark again to clear it.' : ''}</p>${edit ? HINT : LOOK}`}`;
+    const move = n => { S.date = n; return nav(() => markDay(edit))(); };
     on('#prev', () => move(addDays(d, -1)));
     on('#next', () => move(addDays(d, 1)));
     on('#gobtn', () => move(readDate('jump')));
     on('#jump', () => move(readDate('jump')), 'pick');
     on('#jump', (el, e) => { if (e.key === 'Enter') return move(readDate('jump')); }, 'keydown');
-    on('#mk', () => makeMonth(d.slice(0, 7), nav(markDay)));
+    on('#mk', () => makeMonth(d.slice(0, 7), nav(() => markDay(edit))));
     on('.marks button[data-i]', el => {
       const p = data.staff[el.dataset.i], now = shown(d, p.name, p.cells[0]);
       change(d, p.name, p.cells[0], now === el.dataset.c ? '' : el.dataset.c); render();
@@ -513,45 +535,36 @@ async function markDay() {
   await loadRange(d, d, box, render);
 }
 
-/** Editable grid used by the week view and the admin month register. */
-async function grid(box, from, to, canMove) {
+/** Table for the week and month views. */
+async function grid(box, from, to, edit) {
   const render = () => {
     const data = build(from, to);
     const old = box.querySelector('.scroll'), pos = old ? [old.scrollLeft, old.scrollTop] : [0, 0];
     const week = data.days.length <= 7;
     const info = week ? null : monthInfo(data.days.map(x => x.date), j => data.staff.map(p => p.cells[j]), Object.fromEntries(data.days.filter(x => x.holiday).map(x => [x.date, x.holiday])));
-    box.innerHTML = `${info ? monthTiles(info) : ''}${canMove ? `<div class="row between" style="margin-bottom:8px"><button id="wprev">‹ Earlier</button><button id="wnext">Later ›</button></div>` : ''}
-    <p class="muted">${dmy(data.days[0].date)} to ${dmy(data.days[data.days.length - 1].date)}. Tap a box to change it.</p>
-    ${data.days.some(x => !x.created) ? '<p class="card">Some dates belong to a month that has not been created yet.</p>' : ''}
-    <div class="scroll"><table><thead><tr><th class="name">Staff</th>${data.days.map(x => `<th title="${esc(x.holiday)}">${week ? x.date.slice(8) + '-' + x.date.slice(5, 7) : x.date.slice(8)}<br><span class="muted">${dow(x.date)}</span></th>`).join('')}<th>Present</th><th>Leave</th></tr></thead>
+    $('#info').innerHTML = info ? monthTiles(info) : '';
+    box.innerHTML = `${data.days.some(x => !x.created) ? '<p class="card">Some dates belong to a month that has not been created yet.</p>' : ''}
+    <div class="scroll"><table class="att ${week ? 'wk' : 'mo'}"><thead><tr><th class="name">Staff</th>${data.days.map(x => `<th class="${x.date === S.boot.today ? 'now' : ''}" title="${esc(x.holiday)}">${week ? x.date.slice(8) + '-' + x.date.slice(5, 7) : x.date.slice(8)}<br><span class="muted">${dow(x.date)}</span></th>`).join('')}<th class="sum">Present</th><th class="sum">Leave</th></tr></thead>
     <tbody>${data.staff.map((p, i) => {
       const marks = p.cells.map((c, j) => c === null ? null : shown(data.days[j].date, p.name, c)), t = totals(marks);
       return `<tr><td class="name">${nameLink(p.name)}</td>${p.cells.map((c, j) => {
         if (c === null) return '<td class="muted">–</td>';
         const dt = data.days[j].date, m = marks[j];
+        if (!edit) return `<td class="cell"><span class="mk ${m ? 'c' + esc(m) : ''}" title="${esc(p.name)} ${dmy(dt)} ${WORD[m] || 'not marked'}">${esc(m)}</span></td>`;
         return `<td class="cell"><button data-i="${i}" data-j="${j}" aria-label="${esc(p.name)} ${dmy(dt)} ${m || 'blank'}" class="${m ? 'c' + m : ''}${qState(dt, p.name)}" ${locked(c) ? 'disabled' : ''}>${esc(m)}</button></td>`;
       }).join('')}<td><b>${t.present}</b></td><td><b>${t.leave}</b></td></tr>`;
-    }).join('')}</tbody></table></div><p class="muted">${HALF_NOTE}</p>${HINT}`;
-    const s = box.querySelector('.scroll'); s.scrollLeft = old ? pos[0] : (week && new Date(S.date + 'T00:00:00Z').getUTCDay() > 3 ? s.scrollWidth : 0); s.scrollTop = pos[1];
+    }).join('')}</tbody></table></div><p class="muted">${HALF_NOTE}<br>O present · X leave · H half day · S Sunday · PH holiday.${edit ? ' Tap a box to change it.' : ''}</p>${edit ? HINT : LOOK}`;
+    const s = box.querySelector('.scroll'); 
+    const th = s.querySelector('thead th.now');                   // first time: today in sight
+    s.scrollLeft = old ? pos[0] : th ? Math.max(0, th.offsetLeft + th.offsetWidth - s.clientWidth) : 0; s.scrollTop = pos[1];
     on('td.cell button', el => {
       const p = data.staff[el.dataset.i], saved = p.cells[el.dataset.j], dt = data.days[el.dataset.j].date;
       change(dt, p.name, saved, cycle(shown(dt, p.name, saved))); render();
     });
-    const shift = n => { S.date = addDays(S.date, n); return nav(pageMark)(); };
-    on('#wprev', () => shift(-7)); on('#wnext', () => shift(7));
   };
   await loadRange(from, to, box, render);
 }
 
-async function pageRegister() {
-  const months = S.boot.months;
-  if (!months.length) { view.innerHTML = '<div class="card">No month tabs found.</div>'; return; }
-  if (!months.some(m => m.key === S.month)) S.month = thisMonth(months);
-  view.innerHTML = `<h2>Month register</h2><div class="row" style="flex-wrap:nowrap;margin-bottom:8px"><select id="ms" aria-label="Month">${monthOptions(S.month)}</select>${isAdmin() ? '<button id="newm">New month</button>' : ''}</div><div id="body"></div>`;
-  on('#ms', el => { S.month = el.value; return nav(pageRegister)(); }, 'change');
-  on('#newm', () => go('month'));
-  await grid($('#body'), S.month + '-01', lastDay(S.month), false);
-}
 /** The current month, or the latest one before it (next month's tab may already exist). */
 const thisMonth = list => { const past = list.filter(m => m.key <= S.boot.today.slice(0, 7)); return (past.length ? past[past.length - 1] : list[0]).key; };
 const monthOptions = sel => S.boot.months.map(m => `<option value="${m.key}" ${m.key === sel ? 'selected' : ''}>${monthName(m.key)}</option>`).join('');
@@ -576,8 +589,10 @@ async function pageMonth() {
 /* ---------- staff ---------- */
 async function pageStaff() {
   const admin = isAdmin();
-  view.innerHTML = `<h2>Add staff</h2><form class="card" id="af"><label for="sn">Name</label><input id="sn" maxlength="40" autocapitalize="characters" required>
-    <label for="sj">Joining date</label>${dateInput('sj', S.boot.today)}<button class="main wide">Add staff</button></form>${admin ? '<div id="sl"></div>' : ''}`;
+  view.innerHTML = `<h2>Staff</h2><div id="sl"></div><p class="muted">Add new people on the office phone: Add person takes the name, joining date and face together.</p>
+    <details class="card" id="addbox" ${S.addOpen ? 'open' : ''}><summary>Add a name without a face</summary><form id="af"><label for="sn">Name</label><input id="sn" maxlength="40" autocapitalize="characters" required>
+    <label for="sj">Joining date</label>${dateInput('sj', S.boot.today)}<button class="main wide">Add staff</button></form></details>`;
+  if (S.addOpen) { S.addOpen = false; $('#addbox').scrollIntoView(); }
   on('#af', async (el, e) => {
     e.preventDefault();
     const r = await api('addStaff', { name: $('#sn').value, joined: readDate('sj') });
@@ -604,14 +619,14 @@ function staffTables(list) {
     ${p.face ? `<button class="small" data-fx="${i}">Delete face</button>` : ''}${p.left ? `<button class="small" data-re="${i}">Rejoin</button>` : `<button class="small warn" data-rm="${i}">Remove</button>`}</div>`;
   const now = list.map((p, i) => (!p.left || p.left >= today) ? line(p, i) : '').join('');
   const gone = list.map((p, i) => (p.left && p.left < today) ? line(p, i) : '').join('');
-  return `<h3>Current staff</h3><div class="card">${now || 'None'}</div><h3>Left</h3><div class="card">${gone || 'None'}</div><p class="muted">Removing keeps all past attendance.</p>`;
+  return `<h3>Current staff</h3><div class="card plist">${now || 'None'}</div><h3>Left</h3><div class="card plist">${gone || 'None'}</div><p class="muted">Removing keeps all past attendance.</p>`;
 }
 
 /** A click on a name anywhere opens that person's calendar. */
 document.addEventListener('click', e => {
   const b = e.target.closest && e.target.closest('[data-person]'); if (!b || !S.boot) return;
   if (S.tab !== 'reports' || !S.rep || S.rep.type !== 'staff') S.from = S.tab === 'reports' ? 'rep:' + S.rep.type : S.tab;
-  const month = S.tab === 'register' ? S.month : S.tab === 'mark' ? S.date.slice(0, 7) : S.rep ? S.rep.month : '';
+  const month = S.tab === 'register' || S.tab === 'mark' ? S.date.slice(0, 7) : S.rep ? S.rep.month : '';
   S.rep = { type: 'staff', month, person: b.dataset.person };
   go('reports');
 });
@@ -663,25 +678,25 @@ async function pageReports() {
         top = personCalendar(m, info, R.person, marksOf);
       }
       const link = R.type !== 'staff';
-      view.innerHTML = `<div class="noprint">${S.from && R.type === 'staff' ? '<button id="rback" class="small">‹ Back</button>' : ''}<h2>Reports</h2><div class="seg">${[['month', 'Month'], ['year', 'All months'], ['staff', 'One person']].map(([i, n]) => `<button data-r="${i}" class="${R.type === i ? 'on' : ''}">${n}</button>`).join('')}</div>
+      view.innerHTML = `<div class="noprint rtop">${S.from && R.type === 'staff' ? '<button id="rback" class="small">‹ Back</button>' : ''}<h2>Reports</h2><div class="seg">${[['month', 'Month'], ['year', 'All months'], ['staff', 'One person']].map(([i, n]) => `<button data-r="${i}" class="${R.type === i ? 'on' : ''}">${n}</button>`).join('')}</div>
         ${R.type === 'staff' ? `<select id="rp" aria-label="Staff">${names.map(n => `<option ${n === R.person ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select><div id="pinfo"></div>` : ''}
         ${R.type !== 'year' ? `<div class="row" style="flex-wrap:nowrap;margin-top:8px"><button data-mv="${prevMonth(R.month)}" aria-label="Previous month" ${data.some(x => x.key === prevMonth(R.month)) ? '' : 'disabled'}>‹</button><select id="rm" aria-label="Month">${data.map(x => `<option value="${x.key}" ${x.key === R.month ? 'selected' : ''}>${monthName(x.key)}</option>`).join('')}</select><button data-mv="${nextMonth(R.month)}" aria-label="Next month" ${data.some(x => x.key === nextMonth(R.month)) ? '' : 'disabled'}>›</button></div>` : ''}
         <div class="row" style="margin:10px 0"><button id="csv">Download for Excel</button>${R.type === 'month' ? '<button id="reg">Download day-wise</button>' : ''}<button id="pr">Print</button>${R.type === 'staff' && isAdmin() ? '<button id="addnew">Add person</button>' : ''}</div>
         ${unsynced() ? `<p class="muted">${unsynced()} changes are still being saved.</p>` : ''}</div>
-        <h3>${esc(S.boot.company)}<br>${esc(table.title)}</h3>${top}
+        <h3><span>${esc(S.boot.company)}</span><br>${esc(table.title)}</h3><div class="${R.type === 'staff' ? 'two' : ''}"><div>${top}</div><div>
         ${R.type === 'staff' ? '<h3>All months</h3>' : ''}<div class="scroll"><table><thead><tr>${table.head.map((h, i) => `<th class="${i ? '' : 'name'}">${esc(h)}</th>`).join('')}</tr></thead>
         <tbody>${table.rows.map(r => `<tr>${r.map((v, i) => `<td class="${i ? '' : 'name'}">${!i && link ? nameLink(v) : esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
-        <p class="muted">${HALF_NOTE}</p>${link ? '<p class="muted noprint">Click a name to see that person\'s calendar.</p>' : ''}`;
+        <p class="muted">${HALF_NOTE}</p>${link ? '<p class="muted noprint">Click a name to see that person\'s calendar.</p>' : ''}</div></div>`;
       on('#rback', () => { const f = S.from; S.from = ''; if (f.startsWith('rep:')) { R.type = f.slice(4); draw(); } else return go(f); });
       on('[data-r]', el => { R.type = el.dataset.r; S.from = ''; draw(); });
       on('#rm', el => { R.month = el.value; draw(); }, 'change');
       on('[data-mv]', el => { R.month = el.dataset.mv; draw(); });
       on('#rp', el => { R.person = el.value; draw(); }, 'change');
-      on('[data-open]', el => { S.date = el.dataset.open; S.mode = 'day'; S.from = ''; return go('mark'); });
+      on('[data-open]', el => { S.date = el.dataset.open; S.mode.mark = 'day'; S.from = ''; return go('mark'); });
       on('#csv', () => download(table.file, [table.head, ...table.rows, ...(table.foot || []), [], [HALF_NOTE]]));
       on('#reg', () => download(`register-${R.month}.csv`, [...table.full, [], [HALF_NOTE]]));
       on('#pr', () => window.print());
-      on('#addnew', () => go('staff'));
+      on('#addnew', () => { S.addOpen = true; return go('staff'); });
       if (R.type === 'staff' && isAdmin()) personStaff(R.person);
     };
     draw();
@@ -692,10 +707,9 @@ function personCalendar(m, info, name, marksOf) {
   const p = m.staff.find(x => x.name === name);
   if (!p) return `<div class="card">${esc(name)} is not on the ${monthName(m.key)} register.</div>`;
   const k = marksOf(m, p), t = personInfo(m.days, k, info.off, S.boot.today), done = t.present + t.leave;
-  const word = { O: 'Present', X: 'Leave', H: 'Half day', S: 'Sunday', PH: 'Holiday' };
   return `<h3>${monthName(m.key)}</h3><div class="tiles">${tile(t.working, 'Working days')}${tile(t.present, 'Present', 'cO')}${tile(t.leave, 'Leave', 'cX')}${tile(t.half, 'Half days', 'cH')}${tile(t.holidays, 'Holidays', 'cPH')}${tile(t.blank, 'Not marked')}${tile(done ? Math.round(t.present / done * 100) + '%' : '–', 'Attendance')}</div>
     <div class="calg month">${calGrid(m.key, d => { const c = k[+d.slice(8) - 1];
-      return `<button data-open="${d}" class="${c ? 'c' + c : ''}${d === S.boot.today ? ' now' : ''}" ${c === null ? 'disabled' : ''} aria-label="${dmy(d)} ${c === null ? 'not on the register' : word[c] || 'not marked'}"><i>${+d.slice(8)}</i><strong>${c === null ? '' : esc(c)}</strong><small>${c === null ? '' : word[c] || ''}</small></button>`; })}</div>
+      return `<button data-open="${d}" class="${c ? 'c' + c : ''}${d === S.boot.today ? ' now' : ''}" ${c === null ? 'disabled' : ''} aria-label="${dmy(d)} ${c === null ? 'not on the register' : WORD[c] || 'not marked'}"><i>${+d.slice(8)}</i><strong>${c === null ? '' : esc(c)}</strong><small>${c === null ? '' : WORD[c] || ''}</small></button>`; })}</div>
     <p class="muted noprint">Click a day to open it in Mark.</p>`;
 }
 /** Joining details with Remove or Rejoin, for the admin. */

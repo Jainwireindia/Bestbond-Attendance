@@ -92,9 +92,16 @@ function faceLoad() {
   })().catch(e => { facesReady = null; throw e.message && /face program/.test(e.message) ? e : new Error('The face program could not be loaded. Check the internet and try again.'); });
   return facesReady;
 }
+/** The screen works as a lamp while the camera is open: a white page, and full brightness in the Android app (1.1 or newer). */
+function screenLight(on) {
+  document.body.classList.toggle('light', on);
+  if (phone() && AndroidApp.screenLight) AndroidApp.screenLight(on);
+}
+const appVersion = () => { try { return JSON.parse(AndroidApp.status()).version || ''; } catch (e) { return ''; } };
 async function camStart(video) {
   if (!navigator.mediaDevices) throw new Error('This phone does not give the page a camera');
   const run = ++ST.run;
+  screenLight(true);
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } }); }
   catch (e) { throw new Error(e.name === 'NotAllowedError' ? 'Allow the camera for BB Attendance in the phone settings.' : 'The camera could not be opened. Close other camera apps and try again.'); }
@@ -104,7 +111,7 @@ async function camStart(video) {
   return run;
 }
 function camStop() {
-  ST.run++;
+  ST.run++; screenLight(false);
   if (ST.cam) { ST.cam.getTracks().forEach(t => t.stop()); ST.cam = null; }
   if (phone() && AndroidApp.keepAwake) AndroidApp.keepAwake(false);
 }
@@ -151,7 +158,7 @@ function stHome() {
     <div class="card"><div class="row between"><b>Today</b><span>${here} of ${people.length} present</span></div>
     ${done.map(({ p, m }) => `<div class="person"><span class="nm">${esc(p.name)}</span><span class="${m ? 'tag c' + esc(m.code) : 'muted'}">${m ? esc({ O: 'Present', X: 'Absent', H: 'Half day', S: 'Sunday', PH: 'Holiday' }[m.code] || m.code) + (m.time ? ' ' + time12(m.time) : '') : p.faces.length ? 'Not yet' : 'No face added'}</span></div>`).join('')}</div>
     ${noFace ? `<p class="muted">${noFace} ${noFace === 1 ? 'person has' : 'people have'} no face added.</p>` : ''}
-    <button class="wide" id="addp">Add person</button><button class="wide" id="sett">Phone settings</button><p class="muted">Version ${APP_VERSION}</p></div>`;
+    <button class="wide" id="addp">Add person</button><button class="wide" id="sett">Phone settings</button><p class="muted">Version ${APP_VERSION}${appVersion() ? ` · app ${esc(appVersion())}` : ''}</p></div>`;
   on('#scan', stScan); on('#addp', () => stPin('Add person', stAdd)); on('#sett', () => stPin('Phone settings', stSettings));
 }
 const camBox = text => `<div class="cam"><video id="vid" playsinline muted autoplay></video><i></i></div><h2 id="msg" class="msg" role="status">${text}</h2>`;

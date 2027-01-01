@@ -90,3 +90,48 @@ nav button.on{color:var(--navy);font-weight:700;box-shadow:inset 0 3px 0 var(--o
 .lnk{border:0;background:none;padding:0;height:auto;font:inherit;font-weight:600;color:var(--navy);text-align:left;white-space:inherit;text-decoration:underline;text-decoration-color:#A9B7C8;text-underline-offset:3px;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 @media(max-width:520px){.calg.month{gap:3px}.calg.month button{height:54px}.calg.month small{display:none}}
 @media print{.lnk{text-decoration:none}.cO,.cX,.cH,.cS,.cPH{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+/* screen light: white page and a smaller camera box, so that more of the screen lights the face */
+body.light{background:#fff}body.light #top{display:none}
+body.light .cam{width:min(64%,250px)}body.light .st{padding-top:22px}
+.mk{display:inline-flex;width:36px;height:36px;align-items:center;justify-content:center;border:1px solid transparent;border-radius:8px;font-weight:700}
+thead th.now{box-shadow:inset 0 3px 0 var(--orange)}
+.tag.blank{background:#F1F3F6;color:var(--soft)}
+summary{cursor:pointer;font-weight:600}
+
+/* Register and Mark: controls, then totals, then the table */
+.topbar{display:flex;flex-direction:column;gap:8px;margin-bottom:10px}.topbar .seg,.topbar .tiles,.topbar p{margin:0}.topbar p{margin-top:6px}
+#info:empty{display:none}.daybar{display:flex;flex-direction:column;gap:8px}
+/* PC: menu in the top bar, everything on the full width, a whole month without sideways scrolling */
+@media screen and (min-width:900px){
+  main{max-width:1680px;padding:12px 20px 24px}
+  body[data-tab=more] main,body[data-tab=month] main,body[data-tab=scans] main{max-width:1000px}
+  header{min-height:56px;padding:6px 20px}
+  nav{top:0;bottom:auto;left:230px;right:150px;height:56px;justify-content:center;background:none;border:0;padding:0}
+  nav button{flex:0 1 118px;height:56px;flex-direction:row;gap:7px;font-size:14px;color:#C9D5E3;background:none}
+  nav button.on{color:#fff;box-shadow:inset 0 -3px 0 var(--orange)}
+  nav button svg{width:20px;height:20px}
+  .topbar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px 16px}
+  .topbar .seg{flex:0 0 270px}.topbar #bar .row{gap:8px}.topbar #ms{width:180px}
+  .daybar{flex-direction:row;align-items:center;gap:16px}.daybar .datebox{width:170px}
+  #info{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px}.topbar p{margin:0}
+  .topbar .tiles{flex-wrap:nowrap}.topbar .tile{flex:none;display:flex;align-items:baseline;gap:6px;padding:7px 12px}.topbar .tile b{font-size:17px}
+  .scroll{max-height:calc(100vh - 170px)}
+  .plist{display:grid;grid-template-columns:repeat(auto-fill,minmax(430px,1fr));gap:0 36px;padding-top:6px}
+  .plist .person:first-child{border-top:1px solid var(--line)}.plist .person{border-top-color:transparent;border-bottom:1px solid var(--line)}.plist .person:first-child{border-top-color:transparent}
+  table.att{table-layout:fixed}table.att th.name{width:130px}table.att th.sum{width:66px}
+  table.mo th{padding:6px 0}table.mo th.name{padding-left:8px}
+  table.att td.cell button,table.att .mk{width:100%;height:34px;max-width:120px}
+  table.mo td.cell{padding:2px 1px}
+  #af,#uf,#hf,#pf{max-width:560px}
+}
+@media screen and (min-width:1200px){.two{display:grid;grid-template-columns:minmax(0,760px) minmax(0,1fr);gap:0 28px;align-items:start}.two h3:first-child{margin-top:18px}}
+@media print{.topbar .seg,#bar,.noprint{display:none}}
+.person>span:first-child{flex:1}.person>button{flex:none}
+#info .tile{flex-basis:70px;padding:8px 4px}#body p.muted{margin:8px 0}
+@media screen and (min-width:900px){
+  #info .tile{flex-basis:auto;padding:7px 12px}
+  #all{width:auto}
+  .rtop{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}.rtop h2{display:none}.rtop .seg{flex:0 0 380px;margin:0}
+  .rtop>.row{margin:0!important}.rtop select{width:190px}.rtop #pinfo .card{padding:5px 12px;margin:0!important;gap:14px}.rtop #pinfo:empty{display:none}.rtop p{margin:0}
+  .rtop+h3{margin:12px 0 8px}.rtop+h3 br{display:none}.rtop+h3 span::after{content:' · '}
+}
