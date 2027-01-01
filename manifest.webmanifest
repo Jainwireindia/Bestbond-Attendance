@@ -2,7 +2,7 @@
   "name": "BB Attendance",
   "short_name": "BB Attend",
   "description": "Staff attendance register",
-  "id": "./",
+  "id": "/Bestbond-Attendance/",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

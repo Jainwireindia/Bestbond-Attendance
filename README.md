@@ -1,6 +1,6 @@
 # BB Attendance
 
-Installable web app (PWA) for the staff attendance register. Version 2.2.0
+Installable web app (PWA) for the staff attendance register. Version 2.2.1
 
 ## Publish
 1. The web app link is set in `config.js`.

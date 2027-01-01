@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.2.1';
 const MIN_SERVER = '2.1.0';      // oldest Code.gs that works with this page
 const $ = s => document.querySelector(s);
 const view = $('#view');
@@ -515,7 +515,7 @@ async function markDay(edit) {
       ${!day.created ? `<div class="card">This month has not been created yet.${isAdmin() ? `<button class="main wide" id="mk">Create ${monthName(d.slice(0, 7))}</button>` : ' Ask the admin to create it.'}</div>` :
         !data.staff.length ? '<div class="card">No staff on the register for this date.</div>' : `
       ${edit ? '<button class="wide" id="all" style="margin:0 0 10px">Mark all blank as present</button>' : ''}
-      <div class="card plist">${data.staff.map((p, i) => `<div class="person"><span class="nm">${nameLink(p.name)}</span><span class="marks">${
+      <div class="card daylist">${data.staff.map((p, i) => `<div class="person"><span class="sl">${i + 1}</span><span class="nm">${nameLink(p.name)}</span><span class="marks">${
         !edit ? `<span class="tag ${marks[i] ? 'c' + marks[i] : 'blank'}">${esc(WORD[marks[i]] || marks[i] || 'Not marked')}</span>` : locked(p.cells[0]) ? `<button class="c${p.cells[0]}" disabled>${p.cells[0]}</button>` :
         codes.map(c => `<button data-i="${i}" data-c="${c}" aria-pressed="${marks[i] === c}" class="${marks[i] === c ? 'c' + c + qState(d, p.name) : ''}">${c}</button>`).join('')}</span></div>`).join('')}</div>
       <p class="muted">${HALF_NOTE}${edit ? '<br>O present · X leave · H half day · S Sunday · PH holiday. Tap a selected mark again to clear it.' : ''}</p>${edit ? HINT : LOOK}`}`;
@@ -544,10 +544,10 @@ async function grid(box, from, to, edit) {
     const info = week ? null : monthInfo(data.days.map(x => x.date), j => data.staff.map(p => p.cells[j]), Object.fromEntries(data.days.filter(x => x.holiday).map(x => [x.date, x.holiday])));
     $('#info').innerHTML = info ? monthTiles(info) : '';
     box.innerHTML = `${data.days.some(x => !x.created) ? '<p class="card">Some dates belong to a month that has not been created yet.</p>' : ''}
-    <div class="scroll"><table class="att ${week ? 'wk' : 'mo'}"><thead><tr><th class="name">Staff</th>${data.days.map(x => `<th class="${x.date === S.boot.today ? 'now' : ''}" title="${esc(x.holiday)}">${week ? x.date.slice(8) + '-' + x.date.slice(5, 7) : x.date.slice(8)}<br><span class="muted">${dow(x.date)}</span></th>`).join('')}<th class="sum">Present</th><th class="sum">Leave</th></tr></thead>
+    <div class="scroll"><table class="att ${week ? 'wk' : 'mo'}"><thead><tr><th class="name"><span class="sl">Sl</span>Staff</th>${data.days.map(x => `<th class="${x.date === S.boot.today ? 'now' : ''}" title="${esc(x.holiday)}">${week ? x.date.slice(8) + '-' + x.date.slice(5, 7) : x.date.slice(8)}<br><span class="muted">${dow(x.date)}</span></th>`).join('')}<th class="sum">Present</th><th class="sum">Leave</th></tr></thead>
     <tbody>${data.staff.map((p, i) => {
       const marks = p.cells.map((c, j) => c === null ? null : shown(data.days[j].date, p.name, c)), t = totals(marks);
-      return `<tr><td class="name">${nameLink(p.name)}</td>${p.cells.map((c, j) => {
+      return `<tr><td class="name"><span class="sl">${i + 1}</span>${nameLink(p.name)}</td>${p.cells.map((c, j) => {
         if (c === null) return '<td class="muted">–</td>';
         const dt = data.days[j].date, m = marks[j];
         if (!edit) return `<td class="cell"><span class="mk ${m ? 'c' + esc(m) : ''}" title="${esc(p.name)} ${dmy(dt)} ${WORD[m] || 'not marked'}">${esc(m)}</span></td>`;

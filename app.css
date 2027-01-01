@@ -126,7 +126,7 @@ summary{cursor:pointer;font-weight:600}
 }
 @media screen and (min-width:1200px){.two{display:grid;grid-template-columns:minmax(0,760px) minmax(0,1fr);gap:0 28px;align-items:start}.two h3:first-child{margin-top:18px}}
 @media print{.topbar .seg,#bar,.noprint{display:none}}
-.person>span:first-child{flex:1}.person>button{flex:none}
+.person>span:first-child:not(.sl){flex:1}.person>button{flex:none}
 #info .tile{flex-basis:70px;padding:8px 4px}#body p.muted{margin:8px 0}
 @media screen and (min-width:900px){
   #info .tile{flex-basis:auto;padding:7px 12px}
@@ -135,3 +135,11 @@ summary{cursor:pointer;font-weight:600}
   .rtop>.row{margin:0!important}.rtop select{width:190px}.rtop #pinfo .card{padding:5px 12px;margin:0!important;gap:14px}.rtop #pinfo:empty{display:none}.rtop p{margin:0}
   .rtop+h3{margin:12px 0 8px}.rtop+h3 br{display:none}.rtop+h3 span::after{content:' · '}
 }
+/* serial numbers; the day list is one person below the other, with the marks close to the name */
+.sl{display:inline-block;flex:none;width:24px;color:var(--soft);font-weight:400;font-size:13px}
+.daylist .nm{flex:1}
+@media screen and (min-width:900px){
+  .daylist{max-width:620px;padding:6px 16px}.daylist .person{padding:5px 0}.daylist .marks button{height:38px;width:48px}
+  table.att th.name{width:150px}table.att td.name,table.att th.name{max-width:150px}
+}
+@media(max-width:520px){.daylist{padding:10px}.daylist .person{gap:5px}.daylist .sl{width:17px}.daylist .marks{gap:4px}.daylist .marks button{width:38px}}

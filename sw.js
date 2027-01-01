@@ -1,5 +1,5 @@
 // Change the version whenever you publish an update.
-const CACHE = 'bb-attendance-2.2.0';
+const CACHE = 'bb-attendance-2.2.1';
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'station.js', 'config.js', 'manifest.webmanifest',
   'icons/logo.svg', 'icons/icon-32.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 
